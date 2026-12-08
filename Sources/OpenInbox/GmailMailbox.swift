@@ -49,6 +49,16 @@ func displayName(_ address: String) -> String {
     return name.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
 }
 
+private extension GmailLabel {
+    func replacingUnreadCounts(messages: Int?, threads: Int?) -> GmailLabel {
+        GmailLabel(
+            id: id, name: name, type: type, color: color,
+            labelListVisibility: labelListVisibility, messageListVisibility: messageListVisibility,
+            messagesUnread: messages, threadsUnread: threads
+        )
+    }
+}
+
 @MainActor
 final class GmailMailbox: ObservableObject {
     let recipientDirectory = RecipientDirectory()
@@ -61,6 +71,22 @@ final class GmailMailbox: ObservableObject {
 
     private var activeRequest: GmailRequest?
     private var generation = UUID()
+    private var changedRowsDuringFetch: [GmailConversationID: ProtectedConversation] = [:]
+    private var changedLabelsDuringFetch: [String: Set<String>] = [:]
+    private var disconnectedAccountsDuringFetch: Set<String> = []
+    private var accountGenerations: [String: UUID] = [:]
+    private var pendingWrites: [GmailConversationID: PendingWrite] = [:]
+    private var countRefreshes: [String: [String: UUID]] = [:]
+
+    private struct PendingWrite {
+        let id: UUID
+        let task: Task<Void, Error>
+    }
+
+    private struct ProtectedConversation {
+        let row: GmailConversation
+        let knownMessageIDs: Set<String>
+    }
 
     func isShowing(_ request: GmailRequest?) -> Bool {
         request != nil && activeRequest == request
@@ -69,6 +95,7 @@ final class GmailMailbox: ObservableObject {
     func reset() {
         generation = UUID()
         activeRequest = nil
+        changedRowsDuringFetch.removeAll()
         conversations = []
         errors = []
         nextPageTokens = [:]
@@ -76,20 +103,29 @@ final class GmailMailbox: ObservableObject {
     }
 
     func forgetAccount(_ accountID: String) {
+        accountGenerations[accountID] = UUID()
+        disconnectedAccountsDuringFetch.insert(accountID)
+        conversations.removeAll { $0.account.id == accountID }
+        nextPageTokens[accountID] = nil
         labels[accountID] = nil
+        countRefreshes[accountID] = nil
         recipientDirectory.remove(accountID: accountID)
     }
 
     func reload(_ request: GmailRequest, with authentication: GoogleOAuth) async {
-        reset()
+        if activeRequest == request {
+            generation = UUID()
+        } else {
+            reset()
+        }
         activeRequest = request
-        await fetch(request, accounts: request.accounts, more: false, with: authentication)
+        await fetch(request, accounts: request.accounts, mode: .replace, with: authentication)
     }
 
     func loadMore(_ request: GmailRequest, with authentication: GoogleOAuth) async {
         guard request == activeRequest, !loading else { return }
         let accounts = request.accounts.filter { nextPageTokens[$0.id] != nil }
-        await fetch(request, accounts: accounts, more: true, with: authentication)
+        await fetch(request, accounts: accounts, mode: .append, with: authentication)
     }
 
     func refreshNewMail(
@@ -102,7 +138,7 @@ final class GmailMailbox: ObservableObject {
             catch { return }
         }
         guard activeRequest == request, !Task.isCancelled else { return }
-        await fetch(request, accounts: affected, more: false, refreshing: true, with: authentication)
+        await fetch(request, accounts: affected, mode: .arrivals, with: authentication)
     }
 
     func open(_ conversation: GmailConversation, with authentication: GoogleOAuth) async throws -> GmailThread {
@@ -134,7 +170,10 @@ final class GmailMailbox: ObservableObject {
     func setTrash(
         _ trashed: Bool, on conversation: GmailConversation, with authentication: GoogleOAuth
     ) async throws {
-        _ = try await Self.authorized(account: conversation.account, with: authentication) { client in
+        try await mutate(
+            conversation, add: trashed ? ["TRASH"] : [], remove: trashed ? ["INBOX"] : ["TRASH"],
+            with: authentication
+        ) { client in
             if trashed { return try await client.trashThread(id: conversation.reference.id) }
             return try await client.restoreThread(id: conversation.reference.id)
         }
@@ -152,18 +191,138 @@ final class GmailMailbox: ObservableObject {
         on row: GmailConversation, add: [String], remove: [String], with authentication: GoogleOAuth
     ) async throws {
         guard !add.isEmpty || !remove.isEmpty else { return }
-        let thread = try await Self.authorized(account: row.account, with: authentication) { client in
+        try await mutate(row, add: Set(add), remove: Set(remove), with: authentication) { client in
             try await client.updateLabels(threadID: row.reference.id, add: add, remove: remove)
         }
-        if let index = conversations.firstIndex(where: { $0.id == row.id }) {
-            conversations[index] = GmailConversation(account: row.account, reference: row.reference, metadata: thread)
+    }
+
+    private func mutate(
+        _ row: GmailConversation, add: Set<String>, remove: Set<String>, with authentication: GoogleOAuth,
+        operation: @escaping (GmailClient) async throws -> GmailThread
+    ) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        let accountGeneration = accountGenerations[row.account.id]
+        let previous = pendingWrites[row.id]?.task
+        let task = Task { @MainActor [weak self] in
+            if let previous { _ = await previous.result }
+            guard let self, self.accountGenerations[row.account.id] == accountGeneration else { throw CancellationError() }
+            let startingRow = self.conversations.first { $0.id == row.id } ?? row
+            let response = try await Self.authorized(account: row.account, with: authentication, operation: operation)
+            guard self.accountGenerations[row.account.id] == accountGeneration,
+                  authentication.accounts.contains(where: { $0.id == row.account.id }) else { return }
+            self.applyMutation(response, to: startingRow, add: add, remove: remove, with: authentication)
+        }
+        pendingWrites[row.id] = PendingWrite(id: id, task: task)
+        defer { if pendingWrites[row.id]?.id == id { pendingWrites[row.id] = nil } }
+        try await task.value
+    }
+
+    private func applyMutation(
+        _ response: GmailThread, to startingRow: GmailConversation, add: Set<String>, remove: Set<String>,
+        with authentication: GoogleOAuth
+    ) {
+        let index = conversations.firstIndex { $0.id == startingRow.id }
+        let known = index.map { conversations[$0] } ?? startingRow
+        let thread = Self.mergeMutation(response, starting: startingRow.metadata, known: known.metadata, add: add, remove: remove)
+        let updated = GmailConversation(account: known.account, reference: known.reference, metadata: thread)
+        if loading {
+            let previousIDs = changedRowsDuringFetch[updated.id]?.knownMessageIDs ?? []
+            let knownIDs = previousIDs.union(startingRow.metadata?.messages.map(\.id) ?? []).union(thread.messages.map(\.id))
+            changedRowsDuringFetch[updated.id] = ProtectedConversation(row: updated, knownMessageIDs: knownIDs)
+        }
+        if let request = activeRequest, request.accounts.contains(where: { $0.id == updated.account.id }) {
+            let membership = Self.membership(of: thread, in: request)
+            if let index {
+                if membership == .excluded { conversations.remove(at: index) }
+                else { conversations[index] = updated }
+            } else if membership == .included {
+                conversations = Self.sorted(conversations + [updated])
+            }
+        }
+        let change = add.union(remove)
+        let candidateLabels = change.isDisjoint(with: ["UNREAD", "TRASH"]) ? change : known.labelIDs.union(updated.labelIDs).union(change)
+        refreshLabelCounts(candidateLabels, for: updated.account, with: authentication)
+    }
+
+    private static func mergeMutation(
+        _ response: GmailThread, starting: GmailThread?, known: GmailThread?, add: Set<String>, remove: Set<String>
+    ) -> GmailThread {
+        let messages = known?.messages ?? []
+        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, later in later })
+        let received = response.messages.isEmpty ? messages : response.messages
+        var merged = received.map { message in
+            let base = byID[message.id] ?? message
+            if !response.messages.isEmpty && message.hasLabelIDs {
+                return base.replacingLabelIDs(message.labelIDs)
+            }
+            let labels = Set(base.labelIDs).union(add).subtracting(remove)
+            return base.replacingLabelIDs(labels.sorted())
+        }
+
+        // Keep any newer messages a parallel read discovered after this write started.
+        let receivedIDs = Set(received.map(\.id))
+        let startingIDs = Set(starting?.messages.map(\.id) ?? [])
+        merged += messages.filter { !receivedIDs.contains($0.id) && !startingIDs.contains($0.id) }
+        return GmailThread(id: response.id, messages: merged)
+    }
+
+    private enum Membership {
+        case included, excluded, uncertain
+    }
+
+    private static func membership(of thread: GmailThread, in request: GmailRequest) -> Membership {
+        guard !thread.messages.isEmpty else { return .uncertain }
+        let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let queryLabels = ["is:unread": "UNREAD", "is:starred": "STARRED", "in:inbox": "INBOX",
+                           "in:sent": "SENT", "in:drafts": "DRAFT"]
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let simpleConjunction = !terms.contains("or") && !query.contains(where: { "\"{}()".contains($0) })
+        let recognizedLabels = simpleConjunction ? terms.compactMap { queryLabels[$0] } : []
+        let required = Set(request.labelIDs + recognizedLabels)
+        let junk: Set<String> = ["TRASH", "SPAM"]
+        let includeJunk = !junk.isDisjoint(with: request.labelIDs)
+        let candidates = thread.messages.map { Set($0.labelIDs) }.filter { includeJunk || $0.isDisjoint(with: junk) }
+        let union = candidates.reduce(into: Set<String>()) { $0.formUnion($1) }
+        guard !candidates.isEmpty, required.isSubset(of: union) else { return .excluded }
+        guard terms.count == recognizedLabels.count,
+              candidates.contains(where: { required.isSubset(of: $0) }) else { return .uncertain }
+        return .included
+    }
+
+    private func refreshLabelCounts(_ affected: Set<String>, for account: GoogleAccount, with authentication: GoogleOAuth) {
+        let ids = (labels[account.id] ?? []).map(\.id).filter { affected.contains($0) }
+        guard !ids.isEmpty else { return }
+        let revision = UUID()
+        for id in ids { countRefreshes[account.id, default: [:]][id] = revision }
+        if loading { changedLabelsDuringFetch[account.id, default: []].formUnion(ids) }
+        Task { [weak self] in
+            for id in ids {
+                guard let self, self.countRefreshes[account.id]?[id] == revision else { continue }
+                let remote = try? await Self.authorized(account: account, with: authentication) { try await $0.label(id: id) }
+                guard self.countRefreshes[account.id]?[id] == revision else { continue }
+                self.countRefreshes[account.id]?[id] = nil
+                guard let remote, var cached = self.labels[account.id],
+                      let index = cached.firstIndex(where: { $0.id == id }) else { continue }
+                let prior = cached[index]
+                let updated = prior.replacingUnreadCounts(
+                    messages: remote.messagesUnread ?? prior.messagesUnread,
+                    threads: remote.threadsUnread ?? prior.threadsUnread
+                )
+                guard updated != prior else { continue }
+                if self.loading { self.changedLabelsDuringFetch[account.id, default: []].insert(id) }
+                cached[index] = updated
+                self.labels[account.id] = cached
+            }
         }
     }
 
     func createLabel(_ name: String, for account: GoogleAccount, with authentication: GoogleOAuth) async throws {
+        let owner = accountGenerations[account.id]
         let updated = try await Self.authorized(account: account, with: authentication) { client in
             try await client.createLabel(name: name)
         }
+        guard accountGenerations[account.id] == owner else { return }
         storeLabel(updated, for: account)
     }
 
@@ -171,80 +330,155 @@ final class GmailMailbox: ObservableObject {
         _ id: String, for account: GoogleAccount, name: String?, style: GmailLabelStyle?,
         with authentication: GoogleOAuth
     ) async throws {
+        let owner = accountGenerations[account.id]
         let updated = try await Self.authorized(account: account, with: authentication) { client in
             try await client.editLabel(
                 id: id, name: name, textColor: style?.textColor, backgroundColor: style?.backgroundColor,
                 sidebarVisibility: style?.sidebarVisibility, messageVisibility: style?.messageVisibility
             )
         }
+        guard accountGenerations[account.id] == owner else { return }
         storeLabel(updated, for: account)
     }
 
     func deleteLabel(_ id: String, for account: GoogleAccount, with authentication: GoogleOAuth) async throws {
+        let owner = accountGenerations[account.id]
         try await Self.authorized(account: account, with: authentication) { client in
             try await client.deleteLabel(id: id)
         }
+        guard accountGenerations[account.id] == owner else { return }
+        if loading { changedLabelsDuringFetch[account.id, default: []].insert(id) }
+        countRefreshes[account.id]?[id] = nil
         labels[account.id]?.removeAll { $0.id == id }
     }
 
     private func storeLabel(_ label: GmailLabel, for account: GoogleAccount) {
+        if loading { changedLabelsDuringFetch[account.id, default: []].insert(label.id) }
         var items = labels[account.id] ?? []
-        items.removeAll { $0.id == label.id }
-        items.append(label)
+        if let index = items.firstIndex(where: { $0.id == label.id }) {
+            let prior = items[index]
+            items[index] = label.replacingUnreadCounts(
+                messages: label.messagesUnread ?? prior.messagesUnread, threads: label.threadsUnread ?? prior.threadsUnread
+            )
+        } else {
+            items.append(label)
+        }
         labels[account.id] = items
     }
 
+    private enum FetchMode {
+        case replace, append, arrivals
+    }
+
     private func fetch(
-        _ request: GmailRequest, accounts: [GoogleAccount], more: Bool, refreshing: Bool = false,
-        with authentication: GoogleOAuth
+        _ request: GmailRequest, accounts: [GoogleAccount], mode: FetchMode, with authentication: GoogleOAuth
     ) async {
         guard !accounts.isEmpty, !Task.isCancelled else { return }
         let currentGeneration = generation
+        changedRowsDuringFetch.removeAll()
+        changedLabelsDuringFetch.removeAll()
+        disconnectedAccountsDuringFetch.removeAll()
         loading = true
-        if !refreshing { errors = [] }
-        defer { if currentGeneration == generation { loading = false } }
+        defer {
+            if currentGeneration == generation {
+                changedRowsDuringFetch.removeAll()
+                loading = false
+            }
+        }
 
-        var merged = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
-        await withTaskGroup(of: AccountResult.self) { group in
+        let results = await withTaskGroup(of: AccountResult.self, returning: [AccountResult].self) { group in
             for account in accounts {
-                let token = more ? nextPageTokens[account.id] : nil
+                let token = mode == .append ? nextPageTokens[account.id] : nil
                 group.addTask {
                     await Self.fetchAccount(
                         account, request: request, pageToken: token,
-                        includeLabels: !more && !refreshing, with: authentication
+                        includeLabels: mode == .replace, with: authentication
                     )
                 }
             }
+            var collected: [AccountResult] = []
             for await result in group {
                 guard currentGeneration == generation, !Task.isCancelled else {
                     group.cancelAll()
-                    return
+                    return []
                 }
-                if let accountLabels = result.labels {
-                    labels[result.account.id] = accountLabels
-                }
-                if let page = result.page {
-                    if authentication.accounts.contains(where: { $0.id == result.account.id }) {
-                        recipientDirectory.ingest(page.rows.compactMap(\.metadata), accountID: result.account.id)
+                collected.append(result)
+            }
+            return collected
+        }
+
+        guard currentGeneration == generation, !Task.isCancelled else { return }
+        // Start from current state, including actions that succeeded while the read was in flight.
+        let existing = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
+        var merged = existing
+        var newTokens = nextPageTokens
+        var newErrors: [String] = []
+        var receivedPage = false
+        let connected = Set(authentication.accounts.map(\.id))
+        for result in results {
+            let accountID = result.account.id
+            guard connected.contains(accountID), !disconnectedAccountsDuringFetch.contains(accountID) else { continue }
+            if let accountLabels = result.labels {
+                let protected = changedLabelsDuringFetch[accountID] ?? []
+                let unaffected = accountLabels.filter { !protected.contains($0.id) }
+                let edited = (labels[accountID] ?? []).filter { protected.contains($0.id) }
+                labels[accountID] = unaffected + edited
+            }
+            if let error = result.error { newErrors.append("\(result.account.email) — \(error)") }
+            guard let page = result.page else { continue }
+            receivedPage = true
+            recipientDirectory.ingest(page.rows.compactMap(\.metadata), accountID: accountID)
+            if mode == .replace {
+                merged = merged.filter { $0.key.account != accountID || changedRowsDuringFetch[$0.key] != nil }
+            }
+            let previousCount = existing.values.filter { $0.account.id == accountID }.count
+            if mode != .arrivals || previousCount <= page.rows.count { newTokens[accountID] = page.nextPageToken }
+            for row in page.rows {
+                if let protected = changedRowsDuringFetch[row.id] {
+                    if let updated = Self.mergeNewMessages(from: row, into: protected) {
+                        let membership = updated.metadata.map { Self.membership(of: $0, in: request) } ?? .uncertain
+                        if membership == .included || (membership == .uncertain && merged[row.id] != nil) {
+                            merged[row.id] = updated
+                        }
                     }
-                    let previousCount = merged.values.filter { $0.account.id == result.account.id }.count
-                    if !refreshing || previousCount <= page.rows.count {
-                        nextPageTokens[result.account.id] = page.nextPageToken
-                    }
-                    for row in page.rows {
-                        if row.metadata == nil, merged[row.id]?.metadata != nil { continue }
-                        merged[row.id] = row
-                    }
-                }
-                if !refreshing, let error = result.error { errors.append("\(result.account.email) — \(error)") }
-                conversations = merged.values.sorted { left, right in
-                    let leftDate = left.date ?? .distantPast
-                    let rightDate = right.date ?? .distantPast
-                    if leftDate != rightDate { return leftDate > rightDate }
-                    if left.id.account != right.id.account { return left.id.account < right.id.account }
-                    return left.id.thread < right.id.thread
+                } else if row.metadata == nil, let previous = existing[row.id], previous.metadata != nil {
+                    merged[row.id] = previous
+                } else {
+                    merged[row.id] = row
                 }
             }
+        }
+        if mode != .arrivals { errors = newErrors.sorted() }
+        if receivedPage {
+            nextPageTokens = newTokens
+            conversations = Self.sorted(Array(merged.values))
+        }
+    }
+
+    private static func mergeNewMessages(
+        from fetched: GmailConversation, into protected: ProtectedConversation
+    ) -> GmailConversation? {
+        guard let incoming = fetched.metadata, let edited = protected.row.metadata else { return nil }
+        let additions = incoming.messages.filter { !protected.knownMessageIDs.contains($0.id) }
+        guard !additions.isEmpty else { return nil }
+        let messages = (edited.messages + additions).enumerated().sorted { left, right in
+            let leftDate = left.element.date ?? .distantPast
+            let rightDate = right.element.date ?? .distantPast
+            return leftDate == rightDate ? left.offset < right.offset : leftDate < rightDate
+        }.map(\.element)
+        return GmailConversation(
+            account: protected.row.account, reference: fetched.reference,
+            metadata: GmailThread(id: edited.id, messages: messages)
+        )
+    }
+
+    private static func sorted(_ rows: [GmailConversation]) -> [GmailConversation] {
+        rows.sorted { left, right in
+            let leftDate = left.date ?? .distantPast
+            let rightDate = right.date ?? .distantPast
+            if leftDate != rightDate { return leftDate > rightDate }
+            if left.id.account != right.id.account { return left.id.account < right.id.account }
+            return left.id.thread < right.id.thread
         }
     }
 

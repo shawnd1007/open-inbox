@@ -522,7 +522,8 @@ struct GmailHTMLPart: Identifiable, Hashable, Sendable {
 
 struct GmailMessage: Decodable, Identifiable, Hashable, Sendable {
     let id: String
-    let labelIDs: [String]
+    private(set) var labelIDs: [String]
+    private(set) var hasLabelIDs: Bool
     let snippet: String?
     let date: Date?
     let subject: String?
@@ -549,7 +550,9 @@ struct GmailMessage: Decodable, Identifiable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
-        labelIDs = try container.decodeIfPresent([String].self, forKey: .labelIDs) ?? []
+        let decodedLabels = try container.decodeIfPresent([String].self, forKey: .labelIDs)
+        labelIDs = decodedLabels ?? []
+        hasLabelIDs = decodedLabels != nil
         snippet = try container.decodeIfPresent(String.self, forKey: .snippet).map(EmailText.decodeEntities)
         let payload = try container.decodeIfPresent(MessagePart.self, forKey: .payload)
         let internalDate = try container.decodeIfPresent(String.self, forKey: .internalDate)
@@ -571,6 +574,13 @@ struct GmailMessage: Decodable, Identifiable, Hashable, Sendable {
         hasAttachment = payload?.hasAttachment ?? false
         attachments = payload?.attachments(messageID: id) ?? []
         isEditablePlainText = payload?.mimeType?.lowercased() == "text/plain" && !hasAttachment
+    }
+
+    func replacingLabelIDs(_ labels: [String]) -> GmailMessage {
+        var updated = self
+        updated.labelIDs = labels
+        updated.hasLabelIDs = true
+        return updated
     }
 }
 
