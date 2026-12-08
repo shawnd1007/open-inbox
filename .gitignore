@@ -1,0 +1,27 @@
+/.build/
+/.swiftpm/
+/dist/
+/release/
+*.app/
+*.dmg
+*.pkg
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Local OAuth downloads, tokens, and signing credentials
+/.secrets/
+.env
+.env.*
+client_secret*.json
+credentials.json
+oauth-client*.json
+token.json
+tokens.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local design research
+/docs/local/
