@@ -1,9 +1,24 @@
+#if os(iOS)
+import AuthenticationServices
+import UIKit
+#else
 import AppKit
+import Network
+#endif
 import Combine
 import CryptoKit
 import Foundation
-import Network
 import Security
+
+#if os(iOS)
+struct MobileGoogleClient: Identifiable {
+    let configuration: GoogleClientConfiguration
+    let label: String
+    let emailHint: String?
+
+    var id: String { configuration.clientID }
+}
+#endif
 
 struct GoogleClientConfiguration: Codable, Sendable {
     fileprivate let clientID: String
@@ -14,6 +29,39 @@ struct GoogleClientConfiguration: Codable, Sendable {
         case clientSecret = "client_secret"
     }
 
+#if os(iOS)
+    static func iOSClients(bundle: Bundle = .main) -> [MobileGoogleClient] {
+        let types = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+        let schemes = Set(types.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] })
+        let keys = [
+            (clientID: "GoogleOAuthClientID", email: "GoogleOAuthAccountHint"),
+            (clientID: "GoogleOAuthSecondaryClientID", email: "GoogleOAuthSecondaryAccountHint"),
+        ]
+        var seenClientIDs: Set<String> = []
+        return keys.compactMap { key in
+            guard let clientID = bundle.object(forInfoDictionaryKey: key.clientID) as? String,
+                  let configuration = try? make(clientID: clientID, secret: nil),
+                  schemes.contains(configuration.callbackScheme) else {
+                return nil
+            }
+            let email = (bundle.object(forInfoDictionaryKey: key.email) as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard email.isEmpty || (email.contains("@") && !email.contains(where: \.isWhitespace)),
+                  seenClientIDs.insert(configuration.clientID).inserted else {
+                return nil
+            }
+            return MobileGoogleClient(
+                configuration: configuration,
+                label: email.isEmpty ? "Google" : email,
+                emailHint: email.isEmpty ? nil : email
+            )
+        }
+    }
+
+    fileprivate var callbackScheme: String {
+        clientID.split(separator: ".").reversed().joined(separator: ".")
+    }
+#else
     private struct DesktopClient: Decodable {
         let installed: GoogleClientConfiguration
     }
@@ -39,6 +87,11 @@ struct GoogleClientConfiguration: Codable, Sendable {
     }
 
     static func desktop(clientID: String, secret: String?) throws -> Self {
+        try make(clientID: clientID, secret: secret)
+    }
+#endif
+
+    private static func make(clientID: String, secret: String?) throws -> Self {
         let clientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = secret?.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = ".apps.googleusercontent.com"
@@ -95,16 +148,32 @@ final class GoogleOAuth: ObservableObject {
         storageError = keychainReadError
     }
 
-    func signIn(configuration: GoogleClientConfiguration) async throws {
-        try await authorize(configuration: configuration, expectedAccount: nil)
+    func signIn(configuration: GoogleClientConfiguration, loginHint: String? = nil) async throws {
+        try await authorize(configuration: configuration, expectedAccount: nil, loginHint: loginHint)
     }
 
     func reconnect(accountID: String) async throws {
         guard let record = credentials[accountID] else { throw GoogleOAuthError.accountUnavailable }
+#if os(iOS)
+        let clients = GoogleClientConfiguration.iOSClients()
+        let previous = clients.first {
+            $0.id == record.configuration.clientID &&
+                ($0.emailHint == nil || $0.emailHint?.lowercased() == accountID)
+        }
+        let hinted = clients.first { $0.emailHint?.lowercased() == accountID }
+        let singleUnhinted = clients.count == 1 && clients.first?.emailHint == nil ? clients.first : nil
+        guard let client = previous ?? hinted ?? singleUnhinted else {
+            throw GoogleOAuthError.accountClientUnavailable
+        }
+        try await authorize(configuration: client.configuration, expectedAccount: record.account)
+#else
         try await authorize(configuration: record.configuration, expectedAccount: record.account)
+#endif
     }
 
-    private func authorize(configuration: GoogleClientConfiguration, expectedAccount: GoogleAccount?) async throws {
+    private func authorize(
+        configuration: GoogleClientConfiguration, expectedAccount: GoogleAccount?, loginHint: String? = nil
+    ) async throws {
         guard !sampleOnly else { throw GoogleOAuthError.sampleOnly }
         guard !isSigningIn else { throw GoogleOAuthError.signInInProgress }
         isSigningIn = true
@@ -113,16 +182,22 @@ final class GoogleOAuth: ObservableObject {
         let state = try GoogleEndpoints.randomValue()
         let verifier = try GoogleEndpoints.randomValue()
         let challenge = GoogleEndpoints.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-        let listener = try GoogleRedirectListener(expectedState: state)
-        let grant = try await listener.authorize { redirectURI in
+        let makeURL: @MainActor (String) -> URL = { redirectURI in
             GoogleEndpoints.authorizationURL(
                 configuration: configuration,
                 redirectURI: redirectURI,
                 challenge: challenge,
                 state: state,
-                loginHint: expectedAccount?.email
+                loginHint: expectedAccount?.email ?? loginHint
             )
         }
+#if os(iOS)
+        let session = try GoogleMobileAuthorization(scheme: configuration.callbackScheme, expectedState: state)
+        let grant = try await session.authorize(makeURL: makeURL)
+#else
+        let listener = try GoogleRedirectListener(expectedState: state)
+        let grant = try await listener.authorize(makeURL: makeURL)
+#endif
         let tokens = try await GoogleEndpoints.requestTokens(configuration: configuration, parameters: [
             ("grant_type", "authorization_code"),
             ("code", grant.code),
@@ -132,8 +207,10 @@ final class GoogleOAuth: ObservableObject {
         let email = try await GoogleEndpoints.profileEmail(accessToken: tokens.access.token)
         try Task.checkCancellation()
         let id = email.lowercased()
-        if let expectedAccount {
-            guard id == expectedAccount.id else { throw GoogleOAuthError.accountMismatch }
+        if let expectedAccountID = expectedAccount?.id ?? loginHint?.lowercased() {
+            guard id == expectedAccountID else { throw GoogleOAuthError.accountMismatch }
+        }
+        if expectedAccount != nil {
             guard credentials[id] != nil else { throw GoogleOAuthError.accountUnavailable }
         }
         let previous = credentials[id]
@@ -292,6 +369,9 @@ private enum GoogleCredentialStore {
             var item = query
             item[kSecValueData as String] = data
             item[kSecAttrLabel as String] = "Open Inbox Gmail (\(record.account.email))"
+#if os(iOS)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+#endif
             status = SecItemAdd(item as CFDictionary, nil)
             if status == errSecDuplicateItem {
                 status = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
@@ -465,16 +545,128 @@ private enum GoogleEndpoints {
     }
 }
 
+private struct GoogleAuthorizationGrant {
+    let code: String
+    let redirectURI: String
+}
+
+#if os(iOS)
+@MainActor
+private final class GoogleMobileAuthorization: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private static let callbackPath = "/oauth2callback"
+
+    private let scheme: String
+    private let expectedState: String
+    private let anchor: ASPresentationAnchor
+    private var session: ASWebAuthenticationSession?
+    private var authorization: CheckedContinuation<GoogleAuthorizationGrant, Error>?
+    private var timeout: Task<Void, Never>?
+
+    init(scheme: String, expectedState: String) throws {
+        guard let anchor = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive && $0.keyWindow != nil })?
+            .keyWindow else {
+            throw GoogleOAuthError.browserUnavailable
+        }
+        self.scheme = scheme
+        self.expectedState = expectedState
+        self.anchor = anchor
+    }
+
+    func authorize(makeURL: @MainActor (String) -> URL) async throws -> GoogleAuthorizationGrant {
+        let redirectURI = scheme + ":" + Self.callbackPath
+        let url = makeURL(redirectURI)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                authorization = continuation
+                let completion: ASWebAuthenticationSession.CompletionHandler = { [weak self] callback, error in
+                    Task { @MainActor in self?.receive(callback, error: error, redirectURI: redirectURI) }
+                }
+                let session: ASWebAuthenticationSession
+                if #available(iOS 17.4, *) {
+                    session = ASWebAuthenticationSession(
+                        url: url, callback: .customScheme(scheme), completionHandler: completion
+                    )
+                } else {
+                    session = ASWebAuthenticationSession(
+                        url: url, callbackURLScheme: scheme, completionHandler: completion
+                    )
+                }
+                session.presentationContextProvider = self
+                self.session = session
+                guard session.start() else {
+                    finish(.failure(GoogleOAuthError.browserUnavailable))
+                    return
+                }
+                timeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(300)) } catch { return }
+                    self?.cancel(with: GoogleOAuthError.callbackTimeout)
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in self?.cancel(with: CancellationError()) }
+        }
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        anchor
+    }
+
+    private func receive(_ callback: URL?, error: Error?, redirectURI: String) {
+        if let error {
+            if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                finish(.failure(CancellationError()))
+            } else {
+                finish(.failure(GoogleOAuthError.callbackUnavailable))
+            }
+            return
+        }
+
+        guard let callback, let components = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+              components.scheme?.caseInsensitiveCompare(scheme) == .orderedSame,
+              components.host == nil, components.port == nil, components.user == nil, components.password == nil,
+              components.percentEncodedPath == Self.callbackPath, components.fragment == nil,
+              let query = components.queryItems,
+              query.filter({ $0.name == "state" }).map(\.value) == [expectedState] else {
+            finish(.failure(GoogleOAuthError.invalidCallback))
+            return
+        }
+
+        let errors = query.filter { $0.name == "error" }
+        let codes = query.filter { $0.name == "code" }
+        if errors.count == 1, codes.isEmpty, let error = errors[0].value {
+            finish(.failure(error == "access_denied" ? GoogleOAuthError.accessDenied : GoogleOAuthError.authorizationFailed))
+        } else if errors.isEmpty, codes.count == 1, let code = codes[0].value, !code.isEmpty {
+            finish(.success(GoogleAuthorizationGrant(code: code, redirectURI: redirectURI)))
+        } else {
+            finish(.failure(GoogleOAuthError.invalidCallback))
+        }
+    }
+
+    private func cancel(with error: Error) {
+        let activeSession = session
+        finish(.failure(error))
+        activeSession?.cancel()
+    }
+
+    private func finish(_ result: Result<GoogleAuthorizationGrant, Error>) {
+        guard let continuation = authorization else { return }
+        authorization = nil
+        timeout?.cancel()
+        timeout = nil
+        session = nil
+        continuation.resume(with: result)
+    }
+}
+#else
 @MainActor
 private final class GoogleRedirectListener {
-    struct Grant {
-        let code: String
-        let redirectURI: String
-    }
 
     private let listener: NWListener
     private let expectedState: String
-    private var authorization: CheckedContinuation<Grant, Error>?
+    private var authorization: CheckedContinuation<GoogleAuthorizationGrant, Error>?
     private var redirectURI: String?
     private var timeout: Task<Void, Never>?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -492,7 +684,7 @@ private final class GoogleRedirectListener {
         }
     }
 
-    func authorize(makeURL: @escaping @MainActor (String) -> URL) async throws -> Grant {
+    func authorize(makeURL: @escaping @MainActor (String) -> URL) async throws -> GoogleAuthorizationGrant {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -594,7 +786,7 @@ private final class GoogleRedirectListener {
             finish(.failure(error == "access_denied" ? GoogleOAuthError.accessDenied : GoogleOAuthError.authorizationFailed))
         } else if errors.isEmpty, codes.count == 1, let code = codes[0].value, !code.isEmpty {
             reply(connection, status: "200 OK", message: "Authorization received. Return to Open Inbox to finish connecting Gmail.")
-            finish(.success(Grant(code: code, redirectURI: redirectURI)))
+            finish(.success(GoogleAuthorizationGrant(code: code, redirectURI: redirectURI)))
         } else {
             reply(connection, status: "400 Bad Request", message: "Invalid sign-in response.")
         }
@@ -618,7 +810,7 @@ private final class GoogleRedirectListener {
         })
     }
 
-    private func finish(_ result: Result<Grant, Error>) {
+    private func finish(_ result: Result<GoogleAuthorizationGrant, Error>) {
         guard let continuation = authorization else { return }
         authorization = nil
         timeout?.cancel()
@@ -628,10 +820,14 @@ private final class GoogleRedirectListener {
         continuation.resume(with: result)
     }
 }
+#endif
 
 private enum GoogleOAuthError: LocalizedError {
     case sampleOnly
     case invalidConfiguration, signInInProgress, randomFailure, callbackUnavailable, callbackTimeout
+#if os(iOS)
+    case accountClientUnavailable, invalidCallback
+#endif
     case browserUnavailable, accessDenied, authorizationFailed, missingRefreshToken, accountUnavailable
     case reconnect, scopeUpgradeRequired, accountMismatch, clientRejected, unexpectedScope, googleResponse(Int), invalidGoogleResponse
     case connectionFailed, networkTimeout, gmailUnavailable, invalidKeychainRecord, keychain(OSStatus)
@@ -642,16 +838,34 @@ private enum GoogleOAuthError: LocalizedError {
             "Sample-only mode is active. Reopen Open Inbox normally to connect Gmail."
         case .invalidConfiguration:
             "Choose a Google Cloud OAuth client JSON file for the Desktop app application type."
+#if os(iOS)
+        case .accountClientUnavailable:
+            "This build has no Google sign-in configuration for this account. Add its iOS client ID and URL scheme in Xcode, then reinstall Open Inbox."
+        case .invalidCallback:
+            "Google returned a sign-in response that didn’t match the request. Try again from Open Inbox."
+#endif
         case .signInInProgress:
             "A Google sign-in is already in progress. Finish it in your browser and try again."
         case .randomFailure:
+#if os(iOS)
+            "iOS could not start a secure sign-in. Try again."
+#else
             "macOS could not start a secure sign-in. Try again."
+#endif
         case .callbackUnavailable:
+#if os(iOS)
+            "Open Inbox could not receive the Google sign-in response on this iPhone. Try again."
+#else
             "Open Inbox could not receive the sign-in response on this Mac. Try again."
+#endif
         case .callbackTimeout:
             "Google sign-in expired after five minutes. Try again from Open Inbox."
         case .browserUnavailable:
+#if os(iOS)
+            "Open Inbox could not open Google sign-in. Return to the app and try again."
+#else
             "Open Inbox could not open your default browser for Google sign-in."
+#endif
         case .accessDenied:
             "Gmail access was declined. You can try again whenever you’re ready."
         case .authorizationFailed:
@@ -665,9 +879,17 @@ private enum GoogleOAuthError: LocalizedError {
         case .scopeUpgradeRequired:
             "Reconnect this Gmail account to allow Open Inbox to create and change Gmail labels."
         case .accountMismatch:
+#if os(iOS)
+            "Google returned a different Gmail account. Try again and choose the account shown in Open Inbox."
+#else
             "Google returned a different Gmail account. Reconnect and choose the original account."
+#endif
         case .clientRejected:
+#if os(iOS)
+            "Google rejected the iOS OAuth client. Check the client ID and app bundle identifier in Google Cloud."
+#else
             "Google rejected the desktop OAuth client. Download a current JSON file for the client and try again."
+#endif
         case .unexpectedScope:
             "Open Inbox could not get permission to change Gmail labels. Reconnect and grant the requested Gmail permission."
         case .googleResponse(let status):
@@ -683,7 +905,11 @@ private enum GoogleOAuthError: LocalizedError {
         case .invalidKeychainRecord:
             "Open Inbox could not read one or more stored Gmail accounts from Keychain."
         case .keychain(let status):
+#if os(iOS)
+            "Open Inbox could not access iPhone Keychain (error \(status)). Unlock your iPhone and try again."
+#else
             "Open Inbox could not access macOS Keychain (error \(status)). Unlock your login keychain if needed, then try again and allow the macOS prompt."
+#endif
         }
     }
 }

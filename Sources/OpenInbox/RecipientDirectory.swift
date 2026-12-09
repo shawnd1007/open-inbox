@@ -183,7 +183,7 @@ final class RecipientDirectory: ObservableObject {
     }
 }
 
-private enum RecipientAddressList {
+enum RecipientAddressList {
     private static let atom = #"[A-Za-z0-9!#$%&'*+/=?^_{}|~-]+"#
     private static let domain = #"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"#
     private static let address = try! NSRegularExpression(pattern: "\\A\(atom)(?:\\.\(atom))*@\(domain)(?:\\.\(domain))+\\z")

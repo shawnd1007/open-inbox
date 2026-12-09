@@ -432,6 +432,13 @@ struct GmailInboxHistory: Sendable {
     let latestHistoryID: String
 }
 
+struct GmailLabelStyle {
+    let textColor: String?
+    let backgroundColor: String?
+    let sidebarVisibility: String?
+    let messageVisibility: String?
+}
+
 struct GmailLabel: Decodable, Identifiable, Hashable, Sendable {
     struct Color: Decodable, Hashable, Sendable {
         let textColor: String?

@@ -1,6 +1,10 @@
-import AppKit
 import SwiftUI
 import WebKit
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 struct HTMLMessageView: View {
     let html: String
@@ -11,12 +15,18 @@ struct HTMLMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var contentHeight: CGFloat = 72
     @State private var unavailable = false
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .body) private var bodyFontSize = 16.0
+    #else
+    private let bodyFontSize = 14.0
+    #endif
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             HTMLWebView(
                 html: html, allowRemoteImages: allowRemoteImages, prefersDark: colorScheme == .dark,
-                earlierSenders: earlierSenders, height: $contentHeight, unavailable: $unavailable
+                earlierSenders: earlierSenders, bodyFontSize: bodyFontSize,
+                height: $contentHeight, unavailable: $unavailable
             )
                 .frame(height: unavailable ? 1 : contentHeight)
                 .opacity(unavailable ? 0 : 1)
@@ -35,19 +45,21 @@ struct HTMLMessageView: View {
     }
 }
 
-private struct HTMLWebView: NSViewRepresentable {
+@MainActor
+private struct HTMLWebView {
     let html: String
     let allowRemoteImages: Bool
     let prefersDark: Bool
     let earlierSenders: [String]
+    let bodyFontSize: Double
     @Binding var height: CGFloat
     @Binding var unavailable: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> MessageWebView {
+    func makeWebView(coordinator: Coordinator) -> MessageWebView {
         let content = WKUserContentController()
-        content.add(context.coordinator, contentWorld: Coordinator.layoutWorld, name: Coordinator.heightHandler)
+        content.add(coordinator, contentWorld: Coordinator.layoutWorld, name: Coordinator.heightHandler)
         content.addUserScript(WKUserScript(
             source: Coordinator.layoutScript,
             injectionTime: .atDocumentEnd,
@@ -63,20 +75,27 @@ private struct HTMLWebView: NSViewRepresentable {
         let view = MessageWebView(frame: .zero, configuration: configuration)
         view.allowsLinkPreview = false
         view.allowsBackForwardNavigationGestures = false
-        view.navigationDelegate = context.coordinator
-        view.uiDelegate = context.coordinator
+        view.navigationDelegate = coordinator
+        view.uiDelegate = coordinator
+        #if os(iOS)
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        view.scrollView.bounces = false
+        view.scrollView.isDirectionalLockEnabled = true
+        view.scrollView.isScrollEnabled = false
+        #endif
         return view
     }
 
-    func updateNSView(_ view: MessageWebView, context: Context) {
-        context.coordinator.height = $height
-        context.coordinator.unavailable = $unavailable
-        context.coordinator.render(
-            html, allowRemoteImages: allowRemoteImages, prefersDark: prefersDark, earlierSenders: earlierSenders, in: view
+    func updateWebView(_ view: MessageWebView, coordinator: Coordinator) {
+        coordinator.height = $height
+        coordinator.unavailable = $unavailable
+        coordinator.render(
+            html, allowRemoteImages: allowRemoteImages, prefersDark: prefersDark,
+            earlierSenders: earlierSenders, bodyFontSize: bodyFontSize, in: view
         )
     }
 
-    static func dismantleNSView(_ view: MessageWebView, coordinator: Coordinator) {
+    static func dismantleWebView(_ view: MessageWebView, coordinator: Coordinator) {
         coordinator.cancel()
         view.stopLoading()
         view.navigationDelegate = nil
@@ -99,20 +118,22 @@ private struct HTMLWebView: NSViewRepresentable {
         private var allowsRemote = false
         private var darkAppearance = false
         private var previousSenders: [String] = []
+        private var textSize = 0.0
         private var documentID = ""
         private var expectsBlankNavigation = false
         private var documentNavigation: WKNavigation?
 
         func render(
             _ html: String, allowRemoteImages: Bool, prefersDark: Bool = false,
-            earlierSenders: [String] = [], in view: MessageWebView
+            earlierSenders: [String], bodyFontSize: Double, in view: MessageWebView
         ) {
             guard markup != html || allowsRemote != allowRemoteImages || darkAppearance != prefersDark ||
-                previousSenders != earlierSenders else { return }
+                previousSenders != earlierSenders || textSize != bodyFontSize else { return }
             markup = html
             allowsRemote = allowRemoteImages
             darkAppearance = prefersDark
             previousSenders = earlierSenders
+            textSize = bodyFontSize
             cancel()
             view.stopLoading()
             let id = UUID().uuidString
@@ -134,7 +155,7 @@ private struct HTMLWebView: NSViewRepresentable {
                 self.documentNavigation = view.loadHTMLString(
                     Self.document(
                         html, allowRemoteImages: allowRemoteImages, prefersDark: prefersDark,
-                        earlierSenders: earlierSenders, id: id
+                        earlierSenders: earlierSenders, bodyFontSize: bodyFontSize, id: id
                     ),
                     baseURL: nil
                 )
@@ -181,6 +202,9 @@ private struct HTMLWebView: NSViewRepresentable {
             return nil
         }
 
+        #if os(iOS)
+        @available(iOS 18.4, *)
+        #endif
         func webView(
             _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
             initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
@@ -217,16 +241,27 @@ private struct HTMLWebView: NSViewRepresentable {
                   let reported = result["height"] as? Double, reported.isFinite, reported >= 0 else { return }
             let measured = min(Self.maximumHeight, max(24, CGFloat(reported.rounded(.up))))
             if height?.wrappedValue != measured { height?.wrappedValue = measured }
+            #if os(iOS)
+            if let view = message.webView, let width = result["width"] as? Double {
+                view.scrollView.isScrollEnabled = width > Double(view.bounds.width + 1) ||
+                    reported > Double(Self.maximumHeight)
+            }
+            #endif
         }
 
         private func openUserLink(_ action: WKNavigationAction) {
             guard action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
                   let url = action.request.url, MailHTML.isUserLink(url) else { return }
+            #if os(iOS)
+            UIApplication.shared.open(url)
+            #else
             NSWorkspace.shared.open(url)
+            #endif
         }
 
         private static func document(
-            _ html: String, allowRemoteImages: Bool, prefersDark: Bool, earlierSenders: [String], id: String
+            _ html: String, allowRemoteImages: Bool, prefersDark: Bool,
+            earlierSenders: [String], bodyFontSize: Double, id: String
         ) -> String {
             let imageSources = allowRemoteImages ? "data: https:" : "data:"
             let senderHints = (try? JSONEncoder().encode(earlierSenders))?.base64EncodedString() ?? ""
@@ -246,7 +281,7 @@ private struct HTMLWebView: NSViewRepresentable {
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <style>
                 :where(html) { margin: 0; overflow-x: auto; overflow-y: hidden; color: #242A32; background: #fff; }
-                :where(body) { display: flow-root; margin: 0; font: 14px/1.5 -apple-system, sans-serif; overflow-wrap: anywhere; }
+                :where(body) { display: flow-root; margin: 0; font: \(bodyFontSize)px/1.5 -apple-system, sans-serif; overflow-wrap: anywhere; }
                 :where(img, svg, table) { max-width: 100%; }
                 :where(pre) { white-space: pre-wrap; }
                 :where(blockquote) { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 1px solid #B5BFCA; }
@@ -289,6 +324,7 @@ private struct HTMLWebView: NSViewRepresentable {
                 const id = document.querySelector('meta[name="open-inbox-document"]')?.content;
                 if (!body || !id) return;
                 let lastHeight = -1;
+                let lastWidth = -1;
                 let scheduled = false;
 
                 const quote = '[data-open-inbox-quote]';
@@ -521,9 +557,11 @@ private struct HTMLWebView: NSViewRepresentable {
                     const scrollbar = Math.max(0, innerHeight - root.clientHeight);
                     const height = Math.ceil(Math.max(body.scrollHeight + Math.max(0, bounds.top),
                         bounds.bottom, rangeBottom) + Math.max(0, bottomMargin) + scrollbar);
-                    if (Number.isFinite(height) && lastHeight !== height) {
+                    const width = root.scrollWidth;
+                    if (Number.isFinite(height) && (lastHeight !== height || lastWidth !== width)) {
                         lastHeight = height;
-                        window.webkit.messageHandlers.openInboxMeasure.postMessage({ id, height });
+                        lastWidth = width;
+                        window.webkit.messageHandlers.openInboxMeasure.postMessage({ id, height, width });
                     }
                 };
                 const schedule = () => {
@@ -533,6 +571,7 @@ private struct HTMLWebView: NSViewRepresentable {
                 };
 
                 foldHistory();
+                for (const field of document.querySelectorAll('input[type="file" i]')) field.disabled = true;
                 darkenCorrespondence();
                 globalThis.openInboxReportHeight = report;
                 new ResizeObserver(schedule).observe(body);
@@ -545,6 +584,25 @@ private struct HTMLWebView: NSViewRepresentable {
     }
 }
 
+#if os(iOS)
+extension HTMLWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MessageWebView { makeWebView(coordinator: context.coordinator) }
+    func updateUIView(_ view: MessageWebView, context: Context) { updateWebView(view, coordinator: context.coordinator) }
+    static func dismantleUIView(_ view: MessageWebView, coordinator: Coordinator) {
+        dismantleWebView(view, coordinator: coordinator)
+    }
+}
+
+private final class MessageWebView: WKWebView {}
+#else
+extension HTMLWebView: NSViewRepresentable {
+    func makeNSView(context: Context) -> MessageWebView { makeWebView(coordinator: context.coordinator) }
+    func updateNSView(_ view: MessageWebView, context: Context) { updateWebView(view, coordinator: context.coordinator) }
+    static func dismantleNSView(_ view: MessageWebView, coordinator: Coordinator) {
+        dismantleWebView(view, coordinator: coordinator)
+    }
+}
+
 private final class MessageWebView: WKWebView {
     override func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaX) <= abs(event.scrollingDeltaY), let outerScrollView = enclosingScrollView {
@@ -554,6 +612,7 @@ private final class MessageWebView: WKWebView {
         }
     }
 }
+#endif
 
 @MainActor
 private enum MessageResourcePolicy {

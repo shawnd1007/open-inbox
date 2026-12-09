@@ -114,13 +114,6 @@ struct ThreadLabelSheet: View {
     }
 }
 
-struct GmailLabelStyle {
-    let textColor: String?
-    let backgroundColor: String?
-    let sidebarVisibility: String?
-    let messageVisibility: String?
-}
-
 struct LabelEditRequest: Identifiable {
     let title: String
     let name: String

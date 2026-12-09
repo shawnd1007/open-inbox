@@ -1,5 +1,80 @@
 import SwiftUI
 
+struct ReaderMessage: Identifiable {
+    let id: String
+    let sender: String
+    let address: String?
+    let recipient: String?
+    let cc: String?
+    let date: Date?
+    let snippet: String?
+    let isOutgoing: Bool
+    let body: String?
+    let html: String?
+    let remoteHTMLPart: GmailHTMLPart?
+    let hasAttachment: Bool
+    let attachments: [GmailAttachment]
+
+    init(_ row: MailMessage, hasAttachment: Bool) {
+        id = row.id
+        sender = row.sender
+        address = row.address
+        recipient = nil
+        cc = nil
+        date = row.date
+        snippet = nil
+        isOutgoing = row.isOutgoing
+        body = row.body
+        html = nil
+        remoteHTMLPart = nil
+        self.hasAttachment = hasAttachment
+        attachments = []
+    }
+
+    init(_ row: GmailMessage) {
+        id = row.id
+        sender = displayName(row.from ?? "Unknown sender")
+        address = row.from
+        recipient = row.to
+        cc = row.cc
+        date = row.date
+        snippet = row.snippet
+        isOutgoing = row.labelIDs.contains("SENT")
+        body = row.plainText
+        html = row.htmlBody
+        remoteHTMLPart = row.remoteHTMLPart
+        hasAttachment = row.hasAttachment
+        attachments = row.attachments
+    }
+
+    var preview: String? {
+        let text = (snippet ?? body ?? "").prefix(240)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return text.isEmpty ? nil : text
+    }
+
+    var senderEmail: String? {
+        guard let address else { return nil }
+        let email: Substring
+        if let opening = address.lastIndex(of: "<"),
+           let closing = address[opening...].firstIndex(of: ">") {
+            email = address[address.index(after: opening)..<closing]
+        } else {
+            email = address[...]
+        }
+        let value = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.contains("@") ? value : nil
+    }
+
+    var files: [GmailAttachment] {
+        let embedded = MailHTML.embeddedContentIDs(html)
+        return attachments.filter { attachment in
+            guard attachment.isInline, let contentID = attachment.contentID else { return true }
+            return remoteHTMLPart == nil && !embedded.contains(contentID)
+        }
+    }
+}
+
 struct MessageBodyView: View {
     let message: ReaderMessage
     let fetchInline: ((GmailAttachment) async throws -> Data)?

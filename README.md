@@ -6,6 +6,10 @@ Open Inbox is an open-source Gmail client for macOS. It brings multiple Gmail ac
 
 Download and unzip the app archive, then drag **Open Inbox.app** to **Applications** and open it. This release is unnotarized. If macOS blocks it and you trust the download, use Apple’s approval for this app alone and keep your system-wide security settings in place. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
+## Open Inbox for iPhone
+
+The native iPhone build includes the Sample Mailbox and supports a unified inbox for personal Gmail accounts. Build it in Xcode for the Simulator or install it directly on your iPhone. [iPhone build and Google sign-in setup](docs/iPhone-setup.md)
+
 ## Try the sample mailbox
 
 **Sample Mailbox uses fictional mail and requires no Google account or credentials.** Select **Sample Mailbox** in the sidebar. Open **Compose** to try typing a draft and see fictional recipient suggestions. Connect Gmail to save or send real drafts.

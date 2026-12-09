@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import SwiftUI
 
 struct ComposeRequest: Identifiable {
@@ -42,6 +44,7 @@ final class ComposeSession: ObservableObject {
     @Published private(set) var savedInGmail = false
 
     var didSend: (() -> Void)?
+    var didSave: (() -> Void)?
     private let onSave: () -> Void
     private var original: Fields
 
@@ -119,6 +122,7 @@ final class ComposeSession: ObservableObject {
                 operation = nil
                 onSave()
                 if action == .send { didSend?() }
+                if action == .save { didSave?() }
             } catch {
                 problem = error.localizedDescription
                 operation = nil
@@ -159,6 +163,7 @@ final class ComposeSession: ObservableObject {
     }
 }
 
+#if os(macOS)
 struct ComposeSheet: View {
     @ObservedObject private var session: ComposeSession
     @ObservedObject private var authentication: GoogleOAuth
@@ -604,3 +609,5 @@ private struct RecipientKeyboard: NSViewRepresentable {
         }
     }
 }
+
+#endif
