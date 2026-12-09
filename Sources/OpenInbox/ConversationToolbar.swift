@@ -10,7 +10,7 @@ struct ConversationToolbarState: Equatable {
     let unread: Bool
     let starred: Bool
     let inTrash: Bool
-    let canTrash: Bool
+    let canLabel: Bool
     let canReply: Bool
     let canEditDraft: Bool
 }
@@ -46,8 +46,7 @@ struct ConversationToolbar: View {
             )
             control(
                 .trash, state?.inTrash == true ? "Restore from Trash" : "Move to Trash",
-                icon: state?.inTrash == true ? "arrow.uturn.backward" : "trash",
-                available: state?.canTrash == true
+                icon: state?.inTrash == true ? "arrow.uturn.backward" : "trash"
             )
             control(
                 .read, state?.unread == true ? "Mark as Read" : "Mark as Unread",
@@ -55,10 +54,9 @@ struct ConversationToolbar: View {
             )
             control(
                 .move, "Move Conversation", icon: "folder",
-                shortcut: KeyboardShortcut("m", modifiers: [.command, .shift]),
-                available: state?.inTrash != true
+                available: state?.canLabel == true && state?.inTrash != true
             )
-            control(.labels, "Manage Labels", icon: "tag", shortcut: KeyboardShortcut("l", modifiers: .command))
+            control(.labels, "Manage Labels", icon: "tag", available: state?.canLabel == true)
             control(
                 .star, state?.starred == true ? "Remove Star" : "Star Conversation",
                 icon: state?.starred == true ? "star.fill" : "star",
@@ -74,12 +72,10 @@ struct ConversationToolbar: View {
             } else {
                 control(
                     .reply, "Reply", icon: "arrowshape.turn.up.left",
-                    shortcut: KeyboardShortcut("r", modifiers: .command),
                     available: state?.canReply == true
                 )
                 control(
                     .replyAll, "Reply All", icon: "arrowshape.turn.up.left.2",
-                    shortcut: KeyboardShortcut("r", modifiers: [.command, .shift]),
                     available: state?.canReply == true
                 )
                 control(
@@ -98,10 +94,9 @@ struct ConversationToolbar: View {
 
     private func control(
         _ command: ConversationCommand, _ title: String, icon: String,
-        shortcut: KeyboardShortcut? = nil, available: Bool = true, selected: Bool = false
+        available: Bool = true, selected: Bool = false
     ) -> some View {
         ToolbarControl(title: title, icon: icon, selected: selected) { perform(command) }
-            .keyboardShortcut(shortcut)
             .disabled(!available)
     }
 

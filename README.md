@@ -50,4 +50,4 @@ Writing and editing drafts currently use plain text. Use Gmail to edit a draft w
 
 Live checks covered reading from two Gmail accounts, account labels, an HTML newsletter, and clickable links. macOS accepted a local test alert. Live incoming-mail alerts, sending, mailbox writes, and attachment downloads still need end-to-end verification.
 
-[Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[Keyboard shortcuts](docs/Keyboard-shortcuts.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)

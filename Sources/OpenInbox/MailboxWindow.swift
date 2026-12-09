@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -7,6 +8,48 @@ private enum AccountScope: Hashable {
 
 private enum ConversationSelection: Hashable {
     case demo(String), gmail(GmailConversationID)
+}
+
+private struct SelectedConversations: Equatable {
+    private(set) var current: ConversationSelection?
+    private(set) var ids: Set<ConversationSelection> = []
+    private var anchor: ConversationSelection?
+
+    mutating func replace(with id: ConversationSelection?) {
+        current = id
+        anchor = id
+        ids = id.map { [$0] } ?? []
+    }
+
+    mutating func selectAll(in order: [ConversationSelection]) {
+        ids = Set(order)
+        if current.map(ids.contains) != true { current = order.first }
+        anchor = current
+    }
+
+    mutating func toggle(_ id: ConversationSelection, in order: [ConversationSelection]) {
+        if ids.remove(id) != nil {
+            retain(in: order)
+        } else {
+            ids.insert(id)
+            current = id
+            anchor = id
+        }
+    }
+
+    mutating func extend(to id: ConversationSelection, in order: [ConversationSelection]) {
+        guard let end = order.firstIndex(of: id) else { return }
+        let start = anchor.flatMap { order.firstIndex(of: $0) } ?? end
+        ids = Set(order[min(start, end)...max(start, end)])
+        anchor = order[start]
+        current = id
+    }
+
+    mutating func retain(in order: [ConversationSelection]) {
+        ids.formIntersection(order)
+        if current.map(ids.contains) != true { current = order.first(where: ids.contains) }
+        if anchor.map(ids.contains) != true { anchor = current }
+    }
 }
 
 private struct LabelSelection: Hashable {
@@ -31,8 +74,14 @@ private struct RefreshRequest: Hashable {
 
 private enum ConversationActionError: LocalizedError {
     case updateInProgress
+    case bulkFailed(String)
 
-    var errorDescription: String? { "Wait for the current change to finish, then try again." }
+    var errorDescription: String? {
+        switch self {
+        case .updateInProgress: "Wait for the current change to finish, then try again."
+        case let .bulkFailed(message): message
+        }
+    }
 }
 
 struct MailboxWindow: View {
@@ -40,6 +89,7 @@ struct MailboxWindow: View {
     @ObservedObject var notifications: GmailNotifications
     @ObservedObject var accountColors: AccountColors
     let composeWindows: ComposeWindowManager
+    @Binding var showingShortcuts: Bool
     @AppStorage(ComposeDefaults.key) private var defaultSender = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var gmail = GmailMailbox()
@@ -49,7 +99,8 @@ struct MailboxWindow: View {
     @State private var section: MailSection = .inbox
     @State private var category: MailCategory?
     @State private var selectedLabel: LabelSelection?
-    @State private var selection: ConversationSelection?
+    @State private var mailboxSelection = SelectedConversations()
+    @State private var keyboardScrollTarget: ConversationSelection?
     @State private var openedConversation: OpenConversation?
     @State private var searchText = ""
     @State private var submittedQuery = ""
@@ -64,12 +115,19 @@ struct MailboxWindow: View {
     @State private var labelSelection: ThreadLabelSelection?
     @State private var labelEditor: LabelEditRequest?
     @State private var labelToDelete: LabelDeletion?
+    @State private var choosingLabelAccount = false
     @State private var loadingLabelPicker = false
+    @State private var applyingBulk = false
     @State private var pendingConversations: Set<GmailConversationID> = []
     @State private var revealedSwipe: ConversationSwipeReveal<ConversationSelection>?
     @FocusState private var searchFocused: Bool
 
     private let accent = InboxTheme.accent
+
+    private var selection: ConversationSelection? {
+        get { mailboxSelection.current }
+        nonmutating set { mailboxSelection.replace(with: newValue) }
+    }
 
     var body: some View {
         HSplitView {
@@ -108,6 +166,7 @@ struct MailboxWindow: View {
             .background(InboxTheme.chromeBackground)
         }
         .tint(accent)
+        .background { MailboxKeyboardMonitor(perform: runKeyboardShortcut) }
         .onAppear {
             guard !didInitialize else { return }
             didInitialize = true
@@ -140,6 +199,7 @@ struct MailboxWindow: View {
         .sheet(isPresented: $enteringClient) { DesktopClientSheet(connect: startSignIn) }
         .sheet(item: $labelSelection) { ThreadLabelSheet(data: $0) }
         .sheet(item: $labelEditor) { LabelDetailsSheet(request: $0) }
+        .sheet(isPresented: $showingShortcuts) { KeyboardShortcutsView() }
         .alert("Open Inbox", isPresented: $hasAlert) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -164,6 +224,11 @@ struct MailboxWindow: View {
             Button("Delete \(target.label.name)", role: .destructive) { deleteLabel(target) }
         } message: { _ in
             Text("Gmail will remove this label from every message in the account that uses it.")
+        }
+        .confirmationDialog("Choose an account for the new label", isPresented: $choosingLabelAccount) {
+            ForEach(authentication.accounts) { account in
+                Button(account.email) { newLabel(account: account) }
+            }
         }
     }
 
@@ -272,7 +337,7 @@ struct MailboxWindow: View {
                 ForEach(sidebarLabels) { label in
                     navigationRow(
                         label.title, icon: "tag", selected: labelID == label.id, color: label.color,
-                        unread: demo.threads.filter { $0.isUnread && $0.labelIDs.contains(label.id) }.count
+                        unread: demo.threads.filter { $0.isUnread && !$0.isTrashed && $0.labelIDs.contains(label.id) }.count
                     ) {
                         selectLabel(label.id, account: nil)
                     }
@@ -391,7 +456,6 @@ struct MailboxWindow: View {
                     .disabled(gmail.loading)
                     .help("Refresh mailbox")
                     .accessibilityLabel("Refresh mailbox")
-                    .keyboardShortcut("r", modifiers: [.command, .option])
                 }
                 searchField
             }
@@ -416,7 +480,6 @@ struct MailboxWindow: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .keyboardShortcut("f", modifiers: .command)
             .accessibilityLabel("Focus Gmail search")
             TextField(scope == .demo ? "Search sample mail" : "Search Gmail", text: $searchText)
                 .textFieldStyle(.plain)
@@ -447,24 +510,34 @@ struct MailboxWindow: View {
     private var conversationList: some View {
         let rows = displayedConversations
         let nextPage = gmail.isShowing(liveRequest) && !gmail.nextPageTokens.isEmpty ? liveRequest : nil
-        return ScrollView {
-            LazyVStack(spacing: 1) {
-                if scope == .demo {
-                    ForEach(demoRows) { thread in demoRow(thread) }
-                } else {
-                    ForEach(visibleGmailRows) { row in liveRow(row) }
-                    if let request = nextPage {
-                        Button("Load More") {
-                            Task { await gmail.loadMore(request, with: authentication) }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 1) {
+                    if scope == .demo {
+                        ForEach(demoRows) { thread in
+                            demoRow(thread).id(ConversationSelection.demo(thread.id))
                         }
-                        .disabled(gmail.loading)
-                        .padding(.vertical, 13)
+                    } else {
+                        ForEach(visibleGmailRows) { row in
+                            liveRow(row).id(ConversationSelection.gmail(row.id))
+                        }
+                        if let request = nextPage {
+                            Button("Load More") {
+                                Task { await gmail.loadMore(request, with: authentication) }
+                            }
+                            .disabled(gmail.loading)
+                            .padding(.vertical, 13)
+                        }
                     }
                 }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 6)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rows)
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 6)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rows)
+            .onChange(of: keyboardScrollTarget) { target in
+                if let target { proxy.scrollTo(target) }
+                keyboardScrollTarget = nil
+            }
         }
         .overlay {
             if rows.isEmpty && nextPage == nil {
@@ -502,9 +575,13 @@ struct MailboxWindow: View {
 
     @ViewBuilder
     private var readerContent: some View {
-        if scope == .demo, case let .demo(id) = selection,
-           let thread = demo.threads.first(where: { $0.id == id }) {
-            demoReader(thread).id(id)
+        if applyingBulk {
+            ProgressView("Updating conversations…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if selectedCount > 1 {
+            emptyState("\(selectedCount) conversations selected", icon: "rectangle.stack", message: "")
+        } else if let thread = selectedDemoThread() {
+            demoReader(thread).id(thread.id)
         } else if scope != .demo, case let .gmail(id) = selection,
                   let row = visibleGmailRows.first(where: { $0.id == id }) {
             GmailReader(
@@ -526,20 +603,22 @@ struct MailboxWindow: View {
     }
 
     private var toolbarState: ConversationToolbarState? {
-        if let thread = selectedDemoThread() {
+        let sampleThreads = selectedSampleThreads
+        if !sampleThreads.isEmpty {
             return ConversationToolbarState(
-                inInbox: thread.isInInbox, unread: thread.isUnread, starred: thread.isStarred,
-                inTrash: false, canTrash: false, canReply: false, canEditDraft: false
+                inInbox: sampleThreads.contains { $0.isInInbox && !$0.isTrashed },
+                unread: sampleThreads.contains(where: \.isUnread), starred: sampleThreads.allSatisfy(\.isStarred),
+                inTrash: sampleThreads.allSatisfy(\.isTrashed), canLabel: true, canReply: false, canEditDraft: false
             )
         }
-        guard let row = selectedGmailThread() else { return nil }
-        let message = openThread(for: row)?.messages.last
+        let rows = selectedGmailRows
+        guard !rows.isEmpty else { return nil }
+        let message = selectedGmailThread().flatMap { openThread(for: $0)?.messages.last }
         let draft = message?.labelIDs.contains("DRAFT") == true
-        let trashFolder = section == .trash && labelID == nil && submittedQuery.isEmpty
-        let inboxFolder = liveRequest?.labelIDs.contains("INBOX") == true
         return ConversationToolbarState(
-            inInbox: row.labelIDs.contains("INBOX") || inboxFolder, unread: row.isUnread, starred: row.isStarred,
-            inTrash: row.labelIDs.contains("TRASH") || trashFolder, canTrash: true,
+            inInbox: rows.contains(where: inInbox), unread: rows.contains(where: \.isUnread),
+            starred: rows.allSatisfy(\.isStarred), inTrash: rows.allSatisfy(inTrash),
+            canLabel: Set(rows.map(\.account.id)).count == 1,
             canReply: message != nil && !draft, canEditDraft: draft
         )
     }
@@ -548,17 +627,100 @@ struct MailboxWindow: View {
         guard let state = toolbarState, !selectedConversationIsBusy else { return }
         revealedSwipe = nil
         switch command {
-        case .archive: setSystemLabel("INBOX", enabled: !state.inInbox)
-        case .trash:
-            if let row = selectedGmailThread() { trash(row, setting: !state.inTrash) }
-        case .read: setSystemLabel("UNREAD", enabled: !state.unread)
+        case .archive: performSelectedAction(state.inInbox ? .archive : .moveToInbox)
+        case .trash: performSelectedAction(state.inTrash ? .restore : .trash)
+        case .read: performSelectedAction(state.unread ? .markRead : .markUnread)
         case .move: showLabels(isMove: true)
         case .labels: showLabels()
-        case .star: setSystemLabel("STARRED", enabled: !state.starred)
+        case .star: performSelectedAction(.star(!state.starred))
         case .reply, .replyAll, .forward, .editDraft:
             guard let row = selectedGmailThread(), let thread = openThread(for: row),
                   let latest = thread.messages.last else { return }
             compose(command, thread: thread, message: latest, from: row.account)
+        }
+    }
+
+    private func runKeyboardShortcut(_ shortcut: MailboxShortcut) -> Bool {
+        guard !hasAlert, !choosingLabelAccount, !searchFocused else { return false }
+        switch shortcut {
+        case .selectAll:
+            let order = displayedConversations
+            guard !order.isEmpty else { return false }
+            revealedSwipe = nil
+            mailboxSelection.selectAll(in: order)
+        case .deselect:
+            guard selection != nil || revealedSwipe != nil else { return false }
+            revealedSwipe = nil
+            selection = nil
+        case .previous, .next, .extendPrevious, .extendNext:
+            return navigateConversation(shortcut)
+        case .archive, .trash, .markRead, .markUnread, .move, .labels, .star, .reply, .replyAll, .forward:
+            return runMessageShortcut(shortcut)
+        case .search:
+            searchFocused = true
+        case .refresh:
+            guard liveRequest != nil else { return false }
+            revision += 1
+        case .newLabel:
+            if scope == .demo { newLabel() }
+            else if let account = currentLabelAccount ?? selectedAccount ??
+                (authentication.accounts.count == 1 ? authentication.accounts.first : nil) {
+                newLabel(account: account)
+            } else if !authentication.accounts.isEmpty {
+                choosingLabelAccount = true
+            } else {
+                return false
+            }
+        case .help:
+            showingShortcuts = true
+        }
+        return true
+    }
+
+    private func runMessageShortcut(_ shortcut: MailboxShortcut) -> Bool {
+        guard let state = toolbarState, !selectedConversationIsBusy else { return false }
+        switch shortcut {
+        case .archive where state.inInbox: performSelectedAction(.archive)
+        case .trash where !state.inTrash: performSelectedAction(.trash)
+        case .markRead: performSelectedAction(.markRead)
+        case .markUnread: performSelectedAction(.markUnread)
+        case .move where state.canLabel && !state.inTrash: showLabels(isMove: true)
+        case .labels where state.canLabel: showLabels()
+        case .star: performSelectedAction(.star(!state.starred))
+        case .reply where state.canReply: runToolbarCommand(.reply)
+        case .replyAll where state.canReply: runToolbarCommand(.replyAll)
+        case .forward where state.canReply: runToolbarCommand(.forward)
+        default: return false
+        }
+        return true
+    }
+
+    private func navigateConversation(_ shortcut: MailboxShortcut) -> Bool {
+        let order = displayedConversations
+        guard !order.isEmpty else { return false }
+        let backwards = shortcut == .previous || shortcut == .extendPrevious
+        let extend = shortcut == .extendPrevious || shortcut == .extendNext
+        let index = selection.flatMap { order.firstIndex(of: $0) }
+        let targetIndex = index.map { max(0, min(order.count - 1, $0 + (backwards ? -1 : 1))) } ??
+            (backwards ? order.count - 1 : 0)
+        let target = order[targetIndex]
+        if extend { mailboxSelection.extend(to: target, in: order) }
+        else { selection = target }
+        keyboardScrollTarget = target
+        return true
+    }
+
+    private func selectConversation(_ id: ConversationSelection) {
+        revealedSwipe = nil
+        searchFocused = false
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        if flags.contains(.shift) {
+            mailboxSelection.extend(to: id, in: displayedConversations)
+        } else if flags.contains(.command) {
+            mailboxSelection.toggle(id, in: displayedConversations)
+        } else {
+            selection = id
+            if case let .demo(threadID) = id { demo.markRead(threadID) }
         }
     }
 
@@ -577,10 +739,27 @@ struct MailboxWindow: View {
         scope == .demo ? demoRows.map { .demo($0.id) } : visibleGmailRows.map { .gmail($0.id) }
     }
 
+    private var selectedSampleThreads: [MailThread] {
+        if let thread = selectedDemoThread() { return [thread] }
+        return demoRows.filter { mailboxSelection.ids.contains(.demo($0.id)) }
+    }
+
+    private var selectedGmailRows: [GmailConversation] {
+        visibleGmailRows.filter { mailboxSelection.ids.contains(.gmail($0.id)) }
+    }
+
+    private var selectedCount: Int { scope == .demo ? selectedSampleThreads.count : selectedGmailRows.count }
+
+    private func inInbox(_ row: GmailConversation) -> Bool {
+        !inTrash(row) && (row.labelIDs.contains("INBOX") || liveRequest?.labelIDs.contains("INBOX") == true)
+    }
+
+    private func inTrash(_ row: GmailConversation) -> Bool {
+        row.labelIDs.contains("TRASH") || liveRequest?.labelIDs.contains("TRASH") == true
+    }
+
     private var selectedConversationIsBusy: Bool {
-        if loadingLabelPicker { return true }
-        guard case let .gmail(id) = selection else { return false }
-        return pendingConversations.contains(id)
+        applyingBulk || loadingLabelPicker || selectedGmailRows.contains { pendingConversations.contains($0.id) }
     }
 
     private var selectedAccount: GoogleAccount? {
@@ -783,17 +962,21 @@ struct MailboxWindow: View {
     }
 
     private func selectedDemoThread() -> MailThread? {
-        guard case let .demo(id) = selection else { return nil }
+        guard scope == .demo, mailboxSelection.ids.count == 1, case let .demo(id) = selection else { return nil }
         return demo.threads.first { $0.id == id }
     }
 
     private func selectedGmailThread() -> GmailConversation? {
-        guard case let .gmail(id) = selection else { return nil }
+        guard mailboxSelection.ids.count == 1, case let .gmail(id) = selection else { return nil }
         return visibleGmailRows.first { $0.id == id }
     }
 
     private func showLabels(isMove: Bool = false) {
         revealedSwipe = nil
+        if selectedCount > 1 {
+            showBulkLabels(isMove: isMove)
+            return
+        }
         if let thread = selectedDemoThread() {
             var options = sidebarLabels
             let source = labelID
@@ -868,11 +1051,112 @@ struct MailboxWindow: View {
         DisplayLabel(id: "INBOX", title: "Inbox", color: accent)
     }
 
-    private func setSystemLabel(_ id: String, enabled: Bool) {
-        if let thread = selectedDemoThread() {
-            setSampleLabel(id, enabled: enabled, on: thread)
-        } else if let thread = selectedGmailThread() {
-            setLiveLabel(id, enabled: enabled, on: thread)
+    private func showBulkLabels(isMove: Bool) {
+        guard !selectedConversationIsBusy else { return }
+        let sampleThreads = selectedSampleThreads
+        let rows = selectedGmailRows
+        let account = rows.first?.account
+        guard !sampleThreads.isEmpty || (account != nil && rows.allSatisfy { $0.account.id == account?.id }) else {
+            return
+        }
+
+        var options = sidebarLabels
+        if let account {
+            let color = accountColor(for: account)
+            options = userLabels(for: account).map { DisplayLabel($0, fallbackColor: color) }
+        }
+        let source = labelID
+        if isMove {
+            options.removeAll { $0.id == source }
+            options.insert(inboxDestination, at: 0)
+        }
+        let labelSets = sampleThreads.map(\.labelIDs) + rows.flatMap { row in
+            row.metadata?.messages.map { Set($0.labelIDs) } ?? [row.labelIDs]
+        }
+        let initial = Dictionary(uniqueKeysWithValues: options.compactMap { label -> (String, LabelMembership)? in
+            let count = labelSets.filter { $0.contains(label.id) }.count
+            guard count > 0 else { return nil }
+            return (label.id, count == labelSets.count ? .all : .partial)
+        })
+        let title = "\(sampleThreads.count + rows.count) conversations"
+        labelSelection = ThreadLabelSelection(labels: options, subject: title, initial: initial, isMove: isMove) { add, remove in
+            let removed: [String]
+            if isMove, let target = add.first {
+                removed = [source, target == "INBOX" ? nil : "INBOX"].compactMap { $0 }.filter { $0 != target }
+            } else {
+                removed = remove
+            }
+            let action = GmailMailbox.BulkAction.labels(add: add, remove: removed)
+            if sampleThreads.isEmpty { try await updateLiveRows(rows, performing: action) }
+            else { updateSampleThreads(sampleThreads, performing: action) }
+        }
+    }
+
+    private func performSelectedAction(_ action: GmailMailbox.BulkAction) {
+        revealedSwipe = nil
+        if scope == .demo {
+            updateSampleThreads(selectedSampleThreads, performing: action)
+            return
+        }
+        let rows = selectedGmailRows.filter { row in
+            switch action {
+            case .archive: inInbox(row)
+            case .moveToInbox: !inInbox(row) && !inTrash(row)
+            case .trash: !inTrash(row)
+            case .restore: inTrash(row)
+            case .markRead: row.metadata == nil || row.isUnread
+            case .markUnread, .star, .labels: true
+            }
+        }
+        guard !rows.isEmpty else { return }
+        Task {
+            do { try await updateLiveRows(rows, performing: action) }
+            catch { show(error) }
+        }
+    }
+
+    private func updateSampleThreads(_ threads: [MailThread], performing action: GmailMailbox.BulkAction) {
+        let order = displayedConversations
+        let previous = mailboxSelection
+        for thread in threads {
+            switch action {
+            case .archive: demo.archive(thread.id)
+            case .moveToInbox: demo.moveToInbox(thread.id)
+            case .trash: demo.setTrashed(true, on: thread.id)
+            case .restore: demo.setTrashed(false, on: thread.id)
+            case .markRead: demo.setUnread(false, on: thread.id)
+            case .markUnread: demo.setUnread(true, on: thread.id)
+            case let .star(enabled): demo.setStarred(enabled, on: thread.id)
+            case let .labels(add, remove):
+                if add.contains("INBOX") { demo.moveToInbox(thread.id) }
+                if remove.contains("INBOX") { demo.archive(thread.id) }
+                demo.setLabels(on: thread.id, add: add.filter { $0 != "INBOX" }, remove: remove.filter { $0 != "INBOX" })
+            }
+        }
+        retainOrSelectNeighbor(previous, from: order)
+    }
+
+    private func updateLiveRows(_ rows: [GmailConversation], performing action: GmailMailbox.BulkAction) async throws {
+        let targets = Set(rows.map(\.id))
+        guard !applyingBulk, pendingConversations.isDisjoint(with: targets) else {
+            throw ConversationActionError.updateInProgress
+        }
+        let request = liveRequest
+        let order = displayedConversations
+        let previous = mailboxSelection
+        pendingConversations.formUnion(targets)
+        applyingBulk = rows.count > 1
+        defer {
+            pendingConversations.subtract(targets)
+            if rows.count > 1 { applyingBulk = false }
+        }
+        let result = await gmail.performBulk(action, on: rows, with: authentication)
+        if request == liveRequest { retainOrSelectNeighbor(previous, from: order) }
+        if let failure = result.failed.first {
+            if rows.count == 1 { throw ConversationActionError.bulkFailed(failure.message) }
+            throw ConversationActionError.bulkFailed(
+                "Updated \(result.succeeded.count) of \(rows.count) conversations. \(failure.subject): \(failure.message)"
+            )
         }
     }
 
@@ -880,7 +1164,7 @@ struct MailboxWindow: View {
         revealedSwipe = nil
         let previousOrder = displayedConversations
         switch id {
-        case "STARRED": demo.toggleStar(thread.id)
+        case "STARRED": demo.setStarred(enabled, on: thread.id)
         case "UNREAD": demo.setUnread(enabled, on: thread.id)
         case "INBOX":
             if enabled { demo.moveToInbox(thread.id) }
@@ -918,10 +1202,16 @@ struct MailboxWindow: View {
     }
 
     private func selectNeighborIfRemoved(_ removed: ConversationSelection, from order: [ConversationSelection]) {
-        guard selection == removed, let index = order.firstIndex(of: removed) else { return }
+        guard mailboxSelection.ids.contains(removed), !displayedConversations.contains(removed) else { return }
+        retainOrSelectNeighbor(mailboxSelection, from: order)
+    }
+
+    private func retainOrSelectNeighbor(_ previous: SelectedConversations, from order: [ConversationSelection]) {
+        guard mailboxSelection == previous else { return }
         let displayed = displayedConversations
+        mailboxSelection.retain(in: displayed)
+        guard selection == nil, let current = previous.current, let index = order.firstIndex(of: current) else { return }
         let remaining = Set(displayed)
-        guard !remaining.contains(removed) else { return }
         selection = order.dropFirst(index + 1).first(where: remaining.contains) ??
             order.prefix(index).reversed().first(where: remaining.contains) ?? displayed.first
     }
@@ -975,18 +1265,6 @@ struct MailboxWindow: View {
     private func showMessage(_ message: String) {
         alertText = message
         hasAlert = true
-    }
-
-    private func trash(_ row: GmailConversation, setting trashed: Bool) {
-        Task {
-            do {
-                try await updateLiveRow(row) {
-                    try await gmail.setTrash(trashed, on: row, with: authentication)
-                }
-            } catch {
-                show(error)
-            }
-        }
     }
 
     private func compose(
@@ -1162,18 +1440,16 @@ struct MailboxWindow: View {
 
     private func demoRow(_ thread: MailThread) -> some View {
         let id = ConversationSelection.demo(thread.id)
-        let chosen = selection == id
+        let chosen = mailboxSelection.ids.contains(id)
         let markRead = readSwipeAction(unread: thread.isUnread) {
             setSampleLabel("UNREAD", enabled: !thread.isUnread, on: thread)
         }
-        let archive = thread.isInInbox ? archiveSwipeAction {
+        let archive = thread.isInInbox && !thread.isTrashed ? archiveSwipeAction {
             setSampleLabel("INBOX", enabled: false, on: thread)
         } : nil
         return ConversationSwipeView(id: id, revealed: $revealedSwipe, leading: markRead, trailing: archive) {
             Button {
-                revealedSwipe = nil
-                selection = id
-                demo.markRead(thread.id)
+                selectConversation(id)
             } label: {
                 ConversationRow(
                     sender: thread.sender, subject: thread.subject, date: thread.date, snippet: thread.snippet,
@@ -1191,7 +1467,10 @@ struct MailboxWindow: View {
                 }
                 Button(markRead.title, action: markRead.perform)
                 if let archive { Button(archive.title, action: archive.perform) }
-                else { Button("Move to Inbox") { setSampleLabel("INBOX", enabled: true, on: thread) } }
+                else if !thread.isTrashed { Button("Move to Inbox") { setSampleLabel("INBOX", enabled: true, on: thread) } }
+                Button(thread.isTrashed ? "Restore from Trash" : "Move to Trash") {
+                    updateSampleThreads([thread], performing: thread.isTrashed ? .restore : .trash)
+                }
             }
         }
         .transition(mailboxRowTransition)
@@ -1199,22 +1478,19 @@ struct MailboxWindow: View {
 
     private func liveRow(_ row: GmailConversation) -> some View {
         let id = ConversationSelection.gmail(row.id)
-        let chosen = selection == id
+        let chosen = mailboxSelection.ids.contains(id)
         let busy = pendingConversations.contains(row.id) || (chosen && loadingLabelPicker)
         let markRead = readSwipeAction(unread: row.isUnread) {
             setLiveLabel("UNREAD", enabled: !row.isUnread, on: row)
         }
-        let inbox = row.labelIDs.contains("INBOX") || liveRequest?.labelIDs.contains("INBOX") == true
-        let inTrash = row.labelIDs.contains("TRASH") || liveRequest?.labelIDs.contains("TRASH") == true
-        let archive = inbox && !inTrash ? archiveSwipeAction {
+        let archive = inInbox(row) ? archiveSwipeAction {
             setLiveLabel("INBOX", enabled: false, on: row)
         } : nil
         return ConversationSwipeView(
             id: id, revealed: $revealedSwipe, leading: busy ? nil : markRead, trailing: busy ? nil : archive
         ) {
             Button {
-                revealedSwipe = nil
-                selection = id
+                selectConversation(id)
             } label: {
                 ConversationRow(
                     sender: row.sender, subject: row.subject, date: row.date, snippet: row.snippet,
@@ -1230,8 +1506,14 @@ struct MailboxWindow: View {
             .contextMenu {
                 Button(markRead.title, action: markRead.perform).disabled(busy)
                 if let archive { Button(archive.title, action: archive.perform).disabled(busy) }
-                Button("Labels…") { selection = id; showLabels() }.disabled(busy)
-                Button("Move…") { selection = id; showLabels(isMove: true) }.disabled(busy || inTrash)
+                Button("Labels…") {
+                    if !chosen { selection = id }
+                    showLabels()
+                }.disabled(busy)
+                Button("Move…") {
+                    if !chosen { selection = id }
+                    showLabels(isMove: true)
+                }.disabled(busy || inTrash(row))
             }
         }
         .transition(mailboxRowTransition)

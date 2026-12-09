@@ -9,18 +9,24 @@ struct OpenInboxApp: App {
     @StateObject private var notifications = GmailNotifications()
     @StateObject private var composeWindows = ComposeWindowManager()
     @StateObject private var accountColors = AccountColors()
+    @State private var showingShortcuts = false
 
     var body: some Scene {
         Window("Open Inbox", id: "mailbox") {
             MailboxWindow(
                 authentication: authentication, notifications: notifications, accountColors: accountColors,
-                composeWindows: composeWindows
+                composeWindows: composeWindows, showingShortcuts: $showingShortcuts
             )
                 .frame(minWidth: 860, minHeight: 570)
                 .onAppear { notifications.start(using: authentication) }
         }
         .defaultSize(width: 1160, height: 730)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .help) {
+                Button("Keyboard Shortcuts") { showingShortcuts = true }
+            }
+        }
 
         Settings {
             TabView {

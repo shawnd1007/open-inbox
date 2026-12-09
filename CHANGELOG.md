@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Outlook-style shortcuts for mailbox navigation, organizing mail, replying, forwarding, searching, and refreshing. Open **Help → Keyboard Shortcuts** or press **⌘/** for the full list. [Keyboard shortcuts](docs/Keyboard-shortcuts.md)
+- Select all loaded conversations with **⌘A** or build a selection with Shift-click, Command-click, and Shift-arrow keys. Standard text selection remains available in Search and Compose.
+- Archive, trash, mark read or unread, and star selected conversations together. Move and Manage Labels support bulk selections within one Gmail account.
+
 ## v0.1.1 · December 9, 2026
 
 ### Added
