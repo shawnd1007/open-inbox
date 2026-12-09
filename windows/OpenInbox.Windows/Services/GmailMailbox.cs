@@ -175,6 +175,10 @@ internal sealed class GmailMailbox(GmailAccounts accounts, string email) : IMail
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
 
+    public Task<MailBulkResult> ApplyBulkAsync(IReadOnlyList<MailConversation> conversations, MailAction action,
+        CancellationToken ct) =>
+        MailBulk.ApplyAsync(conversations, (conversation, token) => ApplyAsync(conversation, action, token), ct);
+
     public async Task UpdateLabelsAsync(string id, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove,
         CancellationToken ct)
     {
@@ -188,6 +192,10 @@ internal sealed class GmailMailbox(GmailAccounts accounts, string email) : IMail
         await RequestWithoutResultAsync(HttpMethod.Post, $"{ThreadPath(id)}/modify", ct,
             new { addLabelIds = additions, removeLabelIds = removals }).ConfigureAwait(false);
     }
+
+    public Task<MailBulkResult> UpdateLabelsBulkAsync(IReadOnlyList<MailConversation> conversations,
+        IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct) =>
+        MailBulk.ApplyAsync(conversations, (conversation, token) => UpdateLabelsAsync(conversation.Id, add, remove, token), ct);
 
     public async Task<MailLabel> SaveLabelAsync(MailLabel label, CancellationToken ct)
     {
@@ -209,8 +217,10 @@ internal sealed class GmailMailbox(GmailAccounts accounts, string email) : IMail
                 throw new InvalidOperationException("Choose a supported Gmail label color.");
             }
 
-            var brightness = 0.299 * (rgb >> 16) + 0.587 * ((rgb >> 8) & 255) + 0.114 * (rgb & 255);
-            payload["color"] = new { backgroundColor = background, textColor = brightness > 145 ? "#000000" : "#ffffff" };
+            var luminance = 0.2126 * LinearChannel(rgb >> 16) +
+                0.7152 * LinearChannel((rgb >> 8) & 255) + 0.0722 * LinearChannel(rgb & 255);
+            var textColor = (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#ffffff";
+            payload["color"] = new { backgroundColor = background, textColor };
         }
 
         var create = string.IsNullOrWhiteSpace(label.Id);
@@ -429,11 +439,16 @@ internal sealed class GmailMailbox(GmailAccounts accounts, string email) : IMail
         var latest = ordered.LastOrDefault();
         var sender = ordered.LastOrDefault(message => !message.Labels.Contains("SENT") && !message.Labels.Contains("DRAFT")) ?? latest;
         var labels = ordered.SelectMany(message => message.Labels).ToHashSet(StringComparer.Ordinal);
+        var fullyApplied = ordered.FirstOrDefault()?.Labels.ToHashSet(StringComparer.Ordinal) ?? [];
+        foreach (var message in ordered.Skip(1))
+            fullyApplied.IntersectWith(message.Labels);
+
         var preview = latest?.Snippet is { Length: > 0 } latestSnippet ? latestSnippet : WebUtility.HtmlDecode(snippet ?? "");
         return new MailConversation(id, latest?.Subject ?? "", sender?.From ?? "", preview,
             latest?.Date ?? DateTimeOffset.MinValue, labels.ToArray(), labels.Contains("UNREAD"), labels.Contains("STARRED"),
             labels.Contains("INBOX"), labels.Contains("TRASH"), ordered.Any(message => message.HasAttachments),
-            full ? ordered.Select(message => message.AsMailMessage()).ToArray() : null);
+            full ? ordered.Select(message => message.AsMailMessage()).ToArray() : null,
+            FullyAppliedLabelIds: fullyApplied.ToArray());
     }
 
     private async Task<object> BuildMessageAsync(MailDraft draft, bool sending, CancellationToken ct)
@@ -522,7 +537,14 @@ internal sealed class GmailMailbox(GmailAccounts accounts, string email) : IMail
         new(GmailEncoding.Value(label, "id") ?? throw new InvalidOperationException("Gmail returned a label without an identifier."),
             GmailEncoding.Value(label, "name") ?? "",
             GmailEncoding.Value(GmailEncoding.Property(label, "color"), "backgroundColor"),
-            GmailEncoding.Value(label, "labelListVisibility") == "labelHide");
+            GmailEncoding.Value(label, "labelListVisibility") == "labelHide",
+            GmailEncoding.Value(GmailEncoding.Property(label, "color"), "textColor"));
+
+    private static double LinearChannel(int value)
+    {
+        var normalized = value / 255d;
+        return normalized <= 0.04045 ? normalized / 12.92 : Math.Pow((normalized + 0.055) / 1.055, 2.4);
+    }
 
     private static string? CategoryLabel(string? category) => category switch
     {

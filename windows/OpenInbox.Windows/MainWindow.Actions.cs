@@ -19,25 +19,22 @@ public partial class MainWindow
 
     private async void PerformMailAction(object sender, RoutedEventArgs e)
     {
-        if (ThreadList.SelectedItem is not ThreadRow row)
-            return;
-        var conversation = row.Conversation;
-        if (conversation.DraftId is { } draftId)
+        var selected = SelectedRows();
+        if (selected.Length == 1 && selected[0].Conversation.DraftId is { } draftId)
         {
+            var row = selected[0];
             if (MessageBox.Show(this, "Delete this draft?", "Delete draft", MessageBoxButton.YesNo,
                 MessageBoxImage.Question) == MessageBoxResult.Yes)
                 await RunMutation(() => row.Mailbox.DeleteDraftAsync(draftId, lifetime.Token));
             return;
         }
-
-        MailAction action = sender switch
+        await ApplyToSelection(sender switch
         {
-            _ when sender == ArchiveButton => conversation.IsInInbox ? MailAction.Archive : MailAction.MoveToInbox,
-            _ when sender == UnreadButton => conversation.IsUnread ? MailAction.MarkRead : MailAction.MarkUnread,
-            _ when sender == StarButton => conversation.IsStarred ? MailAction.Unstar : MailAction.Star,
-            _ => conversation.IsTrashed ? MailAction.Restore : MailAction.Trash
-        };
-        await RunMutation(() => row.Mailbox.ApplyAsync(conversation, action, lifetime.Token));
+            _ when sender == ArchiveButton => selected.Any(row => row.Conversation.IsInInbox) ? MailAction.Archive : MailAction.MoveToInbox,
+            _ when sender == UnreadButton => selected.Any(row => row.Conversation.IsUnread) ? MailAction.MarkRead : MailAction.MarkUnread,
+            _ when sender == StarButton => ToggleStarAction(selected),
+            _ => selected.All(row => row.Conversation.IsTrashed) ? MailAction.Restore : MailAction.Trash
+        }, selected);
     }
 
     private async Task RunMutation(Func<Task> action, bool refreshLabels = false)
@@ -62,49 +59,52 @@ public partial class MainWindow
 
     private async void ApplyLabels(object sender, RoutedEventArgs e)
     {
-        if (ThreadList.SelectedItem is not ThreadRow row)
+        var selected = OneAccountSelection();
+        if (selected.Length == 0)
             return;
-        var current = row.Conversation.LabelIds.ToHashSet(StringComparer.Ordinal);
-        var available = LabelsFor(row.Mailbox).OrderBy(item => item.Name).ToArray();
+        var available = LabelsFor(selected[0].Mailbox).OrderBy(item => item.Name).ToArray();
         if (available.Length == 0)
         {
             StatusText.Text = "Create a label in the sidebar first.";
             return;
         }
-        var checks = available.Select(label => (Label: label, Box: new CheckBox
+        var checks = available.Select(label =>
         {
-            Content = label.Name, IsChecked = current.Contains(label.Id), Margin = new Thickness(0, 4, 0, 4)
-        })).ToArray();
+            bool? initial = selected.All(row => (row.Conversation.FullyAppliedLabelIds ?? row.Conversation.LabelIds).Contains(label.Id))
+                ? true : selected.Any(row => row.Conversation.LabelIds.Contains(label.Id)) ? null : false;
+            return (Label: label, Initial: initial, Box: new CheckBox
+            {
+                Content = label.Name, IsChecked = initial, Margin = new Thickness(0, 4, 0, 4)
+            });
+        }).ToArray();
         var content = new StackPanel();
-        foreach (var (_, box) in checks)
+        foreach (var (_, _, box) in checks)
             content.Children.Add(box);
         if (!ShowDialog("Apply labels", "Apply", content, maxHeight: 420))
             return;
-        var add = checks.Where(item => item.Box.IsChecked == true && !current.Contains(item.Label.Id))
+        var add = checks.Where(item => item.Box.IsChecked == true && item.Initial != true)
             .Select(item => item.Label.Id).ToArray();
-        var remove = checks.Where(item => item.Box.IsChecked != true && current.Contains(item.Label.Id))
+        var remove = checks.Where(item => item.Box.IsChecked == false && item.Initial != false)
             .Select(item => item.Label.Id).ToArray();
         if (add.Length + remove.Length > 0)
-            await RunMutation(() => row.Mailbox.UpdateLabelsAsync(row.Conversation.Id, add, remove, lifetime.Token));
+            await ApplyLabelsToSelection(selected, add, remove);
     }
 
     private void OpenMoveMenu(object sender, RoutedEventArgs e)
     {
-        if (ThreadList.SelectedItem is not ThreadRow row)
+        var selected = OneAccountSelection();
+        if (selected.Length == 0 || selected.Any(row => row.Conversation.IsTrashed))
             return;
         var menu = MakeMenu(MoveButton);
-        AddMenu(menu, "Inbox", async () => await RunMutation(() =>
-            row.Mailbox.ApplyAsync(row.Conversation, MailAction.MoveToInbox, lifetime.Token)));
-        AddMenu(menu, "Archive", async () => await RunMutation(() =>
-            row.Mailbox.ApplyAsync(row.Conversation, MailAction.Archive, lifetime.Token)));
-        foreach (var label in LabelsFor(row.Mailbox).Where(label => !label.IsHidden).OrderBy(label => label.Name))
+        var source = selectedLabel?.Label?.Id;
+        AddMenu(menu, "Inbox", async () => await ApplyLabelsToSelection(selected, ["INBOX"],
+            source is null ? ["SPAM"] : [source, "SPAM"]));
+        AddMenu(menu, "Archive", async () => await ApplyToSelection(MailAction.Archive, selected));
+        foreach (var label in LabelsFor(selected[0].Mailbox).Where(label => !label.IsHidden && label.Id != source).OrderBy(label => label.Name))
         {
-            var remove = row.Conversation.IsInInbox ? new[] { "INBOX" } : Array.Empty<string>();
-            AddMenu(menu, label.Name, async () => await RunMutation(() =>
-                row.Mailbox.UpdateLabelsAsync(row.Conversation.Id, [label.Id], remove, lifetime.Token)));
+            string[] remove = source is null ? ["INBOX"] : ["INBOX", source];
+            AddMenu(menu, label.Name, async () => await ApplyLabelsToSelection(selected, [label.Id], remove));
         }
-        foreach (var item in menu.Items.OfType<MenuItem>())
-            item.IsEnabled = !row.Conversation.IsTrashed;
         menu.IsOpen = true;
     }
 
@@ -215,17 +215,16 @@ public partial class MainWindow
         var candidates = mailbox.Account.IsSample ? new[] { sample } : gmail.Mailboxes;
         var suggestions = recentRecipients.ToDictionary(pair => pair.Key,
             pair => (IReadOnlyList<string>)pair.Value.ToArray());
-        var compose = new ComposeWindow(candidates, mailbox, draft, lockAccount, suggestions) { Owner = this };
+        var compose = new ComposeWindow(candidates, mailbox, draft, lockAccount, suggestions,
+            accountAccent: GetAccountAccent) { Owner = this };
         compose.MailChanged += async () => await RefreshView();
         compose.Show();
     }
 
     private async void EditDraftClicked(object sender, RoutedEventArgs e) => await EditDraft();
-    private async void ThreadOpened(object sender, MouseButtonEventArgs e) => await EditDraft();
-
     private async void ThreadKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && ThreadList.SelectedItem is ThreadRow { Conversation.DraftId: not null })
+        if (e.Key == Key.Enter && SelectedRows() is [{ Conversation.DraftId: not null }])
         {
             e.Handled = true;
             await EditDraft();
@@ -234,7 +233,7 @@ public partial class MainWindow
 
     private async Task EditDraft()
     {
-        if (changingThread || ThreadList.SelectedItem is not ThreadRow { Conversation.DraftId: { } id } row)
+        if (changingThread || SelectedRows() is not [{ Conversation.DraftId: { } id } row])
             return;
         var existing = OwnedWindows.OfType<ComposeWindow>().FirstOrDefault(window =>
             window.DraftId == id && window.AccountId == row.Mailbox.Account.Id);
@@ -263,7 +262,7 @@ public partial class MainWindow
 
     private async void Reply(MailMessage message, ReplyKind kind)
     {
-        if (ThreadList.SelectedItem is not ThreadRow row || currentConversation is not { } conversation)
+        if (SelectedRows() is not [var row] || currentConversation is not { } conversation)
             return;
         var me = row.Mailbox.Account.Address;
         var from = ParseAddresses(message.ReplyTo ?? message.From).ToArray();
@@ -344,31 +343,9 @@ public partial class MainWindow
             recent.RemoveRange(160, recent.Count - 160);
     }
 
-    private async void WindowKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.F5)
-        {
-            e.Handled = true;
-            await RefreshView(refreshLabels: true);
-        }
-        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F)
-        {
-            e.Handled = true;
-            SearchBox.Focus();
-            SearchBox.SelectAll();
-        }
-        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.N)
-        {
-            e.Handled = true;
-            ComposeNew();
-        }
-    }
-
     private static ContextMenu MakeMenu(UIElement target) => new()
     {
-        PlacementTarget = target, Placement = PlacementMode.Bottom,
-        Background = (System.Windows.Media.Brush)Application.Current.FindResource("RaisedBrush"),
-        Foreground = (System.Windows.Media.Brush)Application.Current.FindResource("TextBrush")
+        PlacementTarget = target, Placement = PlacementMode.Bottom
     };
 
     private static MenuItem AddMenu(ItemsControl parent, string label, Action? click = null)
@@ -380,11 +357,12 @@ public partial class MainWindow
         return item;
     }
 
-    private bool ShowDialog(string title, string accept, FrameworkElement content, double maxHeight = 360, Control? focus = null)
+    private bool ShowDialog(string title, string accept, FrameworkElement content, double maxHeight = 360,
+        Control? focus = null, bool showCancel = true, double width = 410)
     {
         var dialog = new Window
         {
-            Owner = this, Title = title, Width = 410, SizeToContent = SizeToContent.Height,
+            Owner = this, Title = title, Width = width, SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ShowInTaskbar = false, FontFamily = FontFamily, FontSize = FontSize,
             Background = Background, Foreground = Foreground
@@ -397,7 +375,8 @@ public partial class MainWindow
         var cancel = new Button { Content = "Cancel", IsCancel = true, MinWidth = 65, Margin = new Thickness(0, 0, 8, 0) };
         var ok = new Button { Content = accept, IsDefault = true, Style = (Style)FindResource("PrimaryButton"), MinWidth = 65 };
         ok.Click += (_, _) => dialog.DialogResult = true;
-        buttons.Children.Add(cancel);
+        if (showCancel)
+            buttons.Children.Add(cancel);
         buttons.Children.Add(ok);
         body.Children.Add(new ScrollViewer { Content = content, MaxHeight = maxHeight, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         dialog.Content = body;

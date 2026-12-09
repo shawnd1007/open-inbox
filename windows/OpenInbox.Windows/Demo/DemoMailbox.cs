@@ -76,8 +76,8 @@ public sealed partial class DemoMailbox : IMailbox
                 MailAction.MarkUnread => mail with { IsUnread = true },
                 MailAction.Star => mail with { IsStarred = true },
                 MailAction.Unstar => mail with { IsStarred = false },
-                MailAction.Archive => mail with { IsInInbox = false },
-                MailAction.MoveToInbox => mail with { IsInInbox = true, IsTrashed = false },
+                MailAction.Archive when !mail.IsTrashed => mail with { IsInInbox = false },
+                MailAction.MoveToInbox when !mail.IsTrashed => mail with { IsInInbox = true },
                 MailAction.Trash => mail with { IsTrashed = true, IsInInbox = false },
                 MailAction.Restore when mail.IsTrashed => mail with { IsTrashed = false, IsInInbox = thread.WasInInbox },
                 _ => mail
@@ -91,6 +91,10 @@ public sealed partial class DemoMailbox : IMailbox
         }
     }
 
+    public Task<MailBulkResult> ApplyBulkAsync(IReadOnlyList<MailConversation> conversations, MailAction action,
+        CancellationToken ct) =>
+        MailBulk.ApplyAsync(conversations, (conversation, token) => ApplyAsync(conversation, action, token), ct);
+
     public Task UpdateLabelsAsync(string id, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove,
         CancellationToken ct)
     {
@@ -100,20 +104,24 @@ public sealed partial class DemoMailbox : IMailbox
             var thread = FindThread(id);
             var applied = thread.Mail.LabelIds.Union(add.Where(labels.ContainsKey)).Except(remove).ToArray();
             var mail = thread.Mail with { LabelIds = Array.AsReadOnly(applied) };
-            if (remove.Contains("INBOX"))
+            if (!mail.IsTrashed && remove.Contains("INBOX"))
             {
                 mail = mail with { IsInInbox = false };
                 thread = thread with { WasInInbox = false };
             }
-            else if (add.Contains("INBOX"))
+            else if (!mail.IsTrashed && add.Contains("INBOX"))
             {
-                mail = mail with { IsInInbox = true, IsTrashed = false };
+                mail = mail with { IsInInbox = true };
             }
 
             threads[id] = thread with { Mail = mail };
             return Task.CompletedTask;
         }
     }
+
+    public Task<MailBulkResult> UpdateLabelsBulkAsync(IReadOnlyList<MailConversation> conversations,
+        IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct) =>
+        MailBulk.ApplyAsync(conversations, (conversation, token) => UpdateLabelsAsync(conversation.Id, add, remove, token), ct);
 
     public Task<MailLabel> SaveLabelAsync(MailLabel label, CancellationToken ct)
     {

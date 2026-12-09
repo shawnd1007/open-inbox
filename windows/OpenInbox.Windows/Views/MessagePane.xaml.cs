@@ -1,4 +1,6 @@
 using System.IO;
+using System.Net.Mail;
+using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -8,8 +10,15 @@ using Microsoft.Win32;
 
 namespace OpenInbox.Windows.Views;
 
+public sealed record LabelPill(string Title, Brush Background, Brush Foreground);
+
 public partial class MessagePane : UserControl
 {
+    private static readonly AccountSwatch[] SenderSwatches = [AccountSwatch.Purple, AccountSwatch.Teal,
+        AccountSwatch.Orange, AccountSwatch.Green, AccountSwatch.Rose, AccountSwatch.Amber, AccountSwatch.Blue];
+    private readonly List<(Border Frame, TextBlock Initials, AccountSwatch? Swatch)> avatars = [];
+    private bool darkAppearance;
+
     public MessagePane() => InitializeComponent();
 
     public event Action<MailMessage>? ReplyRequested;
@@ -21,6 +30,7 @@ public partial class MessagePane : UserControl
     public void ShowStatus(string title, string? detail = null)
     {
         MessagesPanel.Children.Clear();
+        avatars.Clear();
         ConversationPanel.Visibility = Visibility.Collapsed;
         StatusTitle.Text = title;
         StatusDetail.Text = detail ?? "";
@@ -28,7 +38,8 @@ public partial class MessagePane : UserControl
         StatusPanel.Visibility = Visibility.Visible;
     }
 
-    public void ShowConversation(MailConversation? conversation, IMailbox? mailbox)
+    public void ShowConversation(MailConversation? conversation, IMailbox? mailbox, Brush? accountAccent = null,
+        IEnumerable<LabelPill>? labels = null, bool dark = false)
     {
         if (conversation is null)
         {
@@ -37,6 +48,7 @@ public partial class MessagePane : UserControl
         }
 
         MessagesPanel.Children.Clear();
+        avatars.Clear();
         MessageScroll.ScrollToTop();
         StatusPanel.Visibility = Visibility.Collapsed;
         ConversationPanel.Visibility = Visibility.Visible;
@@ -45,6 +57,8 @@ public partial class MessagePane : UserControl
         var messages = conversation.Messages ?? [];
         var count = messages.Count == 1 ? "1 message" : $"{messages.Count} messages";
         DetailsText.Text = mailbox is null ? count : $"{mailbox.Account.Address}  ·  {count}";
+        SetConversationLabels(labels ?? []);
+        SetAppearance(accountAccent, dark);
 
         if (messages.Count == 0)
         {
@@ -54,6 +68,22 @@ public partial class MessagePane : UserControl
 
         for (var index = 0; index < messages.Count; index++)
             MessagesPanel.Children.Add(CreateMessageCard(messages[index], mailbox, index == messages.Count - 1));
+    }
+
+    public void SetConversationLabels(IEnumerable<LabelPill> labels)
+    {
+        var pills = labels.ToArray();
+        ReaderLabels.ItemsSource = pills;
+        ReaderLabels.Visibility = pills.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    public void SetAppearance(Brush? accountAccent, bool dark)
+    {
+        darkAppearance = dark;
+        AccountMarker.Fill = accountAccent;
+        AccountMarker.Visibility = accountAccent is null ? Visibility.Collapsed : Visibility.Visible;
+        foreach (var (frame, initials, swatch) in avatars)
+            ColorAvatar(frame, initials, swatch);
     }
 
     private Border CreateMessageCard(MailMessage message, IMailbox? mailbox, bool expanded)
@@ -66,14 +96,15 @@ public partial class MessagePane : UserControl
             Text = Initials(sender), FontSize = 11, FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
         };
-        initials.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
         var avatar = new Border
         {
             Width = 34, Height = 34, CornerRadius = new CornerRadius(17),
             Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
-            Child = initials
+            BorderThickness = new Thickness(1), Child = initials
         };
-        avatar.SetResourceReference(Border.BackgroundProperty, "AccentSoftBrush");
+        var swatch = SenderSwatch(message.From, mailbox?.Account.Address);
+        avatars.Add((avatar, initials, swatch));
+        ColorAvatar(avatar, initials, swatch);
         DockPanel.SetDock(avatar, Dock.Left);
         header.Children.Add(avatar);
 
@@ -129,6 +160,25 @@ public partial class MessagePane : UserControl
         };
         card.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
         return card;
+    }
+
+    private void ColorAvatar(Border frame, TextBlock initials, AccountSwatch? swatch)
+    {
+        var accent = swatch is { } value ? AccountColors.SwatchBrush(value, darkAppearance) : (Brush)FindResource("AccentBrush");
+        frame.BorderBrush = accent;
+        frame.Background = AccountColors.BadgeBackground(accent, solid: false);
+        initials.Foreground = AccountColors.BadgeForeground(frame.Background);
+    }
+
+    private static AccountSwatch? SenderSwatch(string from, string? account)
+    {
+        string address = MailAddress.TryCreate(from, out var parsed) ? parsed.Address : from;
+        if (address.Equals(account, StringComparison.OrdinalIgnoreCase))
+            return null;
+        uint hash = 0;
+        foreach (byte value in Encoding.UTF8.GetBytes(address.ToLowerInvariant()))
+            hash = unchecked(hash * 31 + value);
+        return SenderSwatches[hash % SenderSwatches.Length];
     }
 
     private StackPanel CreateMessageBody(MailMessage message, IMailbox? mailbox)

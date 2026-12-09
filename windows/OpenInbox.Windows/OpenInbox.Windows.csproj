@@ -9,7 +9,7 @@
     <RootNamespace>OpenInbox.Windows</RootNamespace>
     <ApplicationIcon>OpenInboxIcon.ico</ApplicationIcon>
     <Product>Open Inbox</Product>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="OpenInboxIcon.ico" />

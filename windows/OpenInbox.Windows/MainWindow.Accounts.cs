@@ -65,6 +65,7 @@ public partial class MainWindow
             var mailbox = await connect(request.Token);
             ResetToInbox(mailbox.Account.Id);
             await RefreshView(navigation: true, refreshLabels: true);
+            ApplyAppearance();
             _ = CheckForNewMail();
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
@@ -98,6 +99,7 @@ public partial class MainWindow
             var nextAccount = accountId == id ? gmail.Mailboxes.Count > 0 ? UnifiedId : sample.Account.Id : accountId;
             ResetToInbox(nextAccount);
             await RefreshView(navigation: true, refreshLabels: true);
+            ApplyAppearance();
             SavePreferences();
         }
         catch (Exception error) { StatusText.Text = FriendlyError(error); }
@@ -123,6 +125,7 @@ public partial class MainWindow
     private void OpenPreferencesMenu(object sender, RoutedEventArgs e)
     {
         var menu = MakeMenu(PreferencesButton);
+        AddAccountColorMenu(menu);
         var defaultFrom = AddMenu(menu, "Default From");
         var preferred = AddMenu(defaultFrom, "Automatic", () => SetDefaultFrom(null));
         preferred.IsCheckable = true;
@@ -267,6 +270,7 @@ public partial class MainWindow
         public string? DefaultFrom { get; set; }
         public bool Notifications { get; set; }
         public HashSet<string> MutedAccounts { get; set; } = [];
+        public Dictionary<string, string> AccountColorChoices { get; set; } = [];
 
         public static Preferences Load(string directory)
         {
@@ -278,6 +282,7 @@ public partial class MainWindow
                     settings = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(path)) ?? settings;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+            settings.AccountColorChoices ??= [];
             settings.path = path;
             return settings;
         }

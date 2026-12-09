@@ -4,7 +4,7 @@ Open Inbox is an open-source Gmail client for macOS and Windows. It brings multi
 
 **[Download Open Inbox v0.1.1 for Mac](https://github.com/shawnd1007/open-inbox/releases/tag/v0.1.1)**
 
-**[Download Open Inbox v0.1.0 for Windows (x64 preview)](https://github.com/shawnd1007/open-inbox/releases/tag/windows-v0.1.0)** · [Windows setup and build instructions](docs/Windows.md)
+**[Download Open Inbox v0.1.1 for Windows (x64 preview)](https://github.com/shawnd1007/open-inbox/releases/tag/windows-v0.1.1)** · [Windows setup and build instructions](docs/Windows.md)
 
 Download and unzip the app archive, then drag **Open Inbox.app** to **Applications** and open it. This release is unnotarized. If macOS blocks it and you trust the download, use Apple’s approval for this app alone and keep your system-wide security settings in place. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
@@ -52,4 +52,4 @@ Writing and editing drafts currently use plain text. Use Gmail to edit a draft w
 
 Live checks covered reading from two Gmail accounts, account labels, an HTML newsletter, and clickable links. macOS accepted a local test alert. Live incoming-mail alerts, sending, mailbox writes, and attachment downloads still need end-to-end verification.
 
-[Keyboard shortcuts](docs/Keyboard-shortcuts.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[Mac keyboard shortcuts](docs/Keyboard-shortcuts.md) · [Windows keyboard shortcuts](docs/Windows-keyboard-shortcuts.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)

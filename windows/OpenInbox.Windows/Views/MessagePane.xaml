@@ -13,8 +13,21 @@
                 <StackPanel>
                     <TextBlock x:Name="SubjectText" FontSize="23" FontWeight="SemiBold" TextWrapping="Wrap"
                                Foreground="{DynamicResource TextBrush}" AutomationProperties.HeadingLevel="Level1"/>
-                    <TextBlock x:Name="DetailsText" Margin="0,6,0,0" FontSize="12"
-                               Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+                    <DockPanel Margin="0,7,0,0">
+                        <Rectangle x:Name="AccountMarker" DockPanel.Dock="Left" Width="8" Height="8" RadiusX="2" RadiusY="2" Margin="0,0,6,0" />
+                        <TextBlock x:Name="DetailsText" FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                    <ItemsControl x:Name="ReaderLabels" Margin="0,3,0,0">
+                        <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{Binding Background}" Padding="8,3" CornerRadius="8" Margin="0,5,5,0">
+                                    <TextBlock Text="{Binding Title}" Foreground="{Binding Foreground}" FontSize="11" />
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                 </StackPanel>
             </Border>
             <ScrollViewer x:Name="MessageScroll" Grid.Row="1" Padding="25,12,25,25"

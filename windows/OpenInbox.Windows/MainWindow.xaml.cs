@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer searchDelay = new() { Interval = TimeSpan.FromMilliseconds(380) };
     private readonly DispatcherTimer refreshTimer = new() { Interval = TimeSpan.FromSeconds(45) };
+    private static readonly string[] Categories = ["All", "Primary", "Social", "Promotions", "Updates", "Forums"];
     private readonly ObservableCollection<ThreadRow> rows = [];
     private readonly Dictionary<string, IReadOnlyList<MailLabel>> labels = [];
     private readonly Dictionary<string, string> pageTokens = [];
@@ -44,6 +45,8 @@ public partial class MainWindow : Window
     private bool changingThread;
     private bool polling;
     private MailConversation? currentConversation;
+    private string? readingKey;
+    private int mailViewVersion;
 
     public MainWindow()
     {
@@ -51,11 +54,12 @@ public partial class MainWindow : Window
         gmail = new GmailAccounts(directory);
         preferences = Preferences.Load(directory);
         accountId = gmail.Mailboxes.Count > 0 ? UnifiedId : sample.Account.Id;
+        InitializeAppearance();
         InitializeComponent();
         ThreadList.ItemsSource = rows;
-        FolderList.ItemsSource = Folders;
+        FolderList.ItemsSource = FolderItems();
         FolderList.SelectedIndex = 0;
-        CategoryList.ItemsSource = new[] { "All", "Primary", "Social", "Promotions", "Updates", "Forums" };
+        CategoryList.ItemsSource = CategoryItems();
         CategoryList.SelectedIndex = 0;
         ReadingPane.ReplyRequested += message => Reply(message, ReplyKind.Reply);
         ReadingPane.ReplyAllRequested += message => Reply(message, ReplyKind.ReplyAll);
@@ -87,6 +91,7 @@ public partial class MainWindow : Window
         lifetime.Cancel();
         searchDelay.Stop();
         refreshTimer.Stop();
+        StopWatchingAppearance();
         tray?.Dispose();
         trayIcon?.Dispose();
     }
@@ -110,8 +115,8 @@ public partial class MainWindow : Window
         if (gmail.Mailboxes.Count != 0)
             accounts.Add(new("Unified Inbox", "\uE8B7", AccountId: UnifiedId));
         accounts.AddRange(gmail.Mailboxes.Select(mailbox => new NavItem(mailbox.Account.Address, "\uE715",
-            AccountId: mailbox.Account.Id, Description: mailbox.Account.Address)));
-        accounts.Add(new("Sample Mailbox", "\uE715", AccountId: sample.Account.Id));
+            AccountId: mailbox.Account.Id, Description: mailbox.Account.Address, Accent: GetAccountAccent(mailbox.Account))));
+        accounts.Add(new("Sample Mailbox", "\uE715", AccountId: sample.Account.Id, Accent: GetAccountAccent(sample.Account)));
         if (!accounts.Any(account => account.AccountId == accountId))
             accountId = gmail.Mailboxes.Count > 0 ? UnifiedId : sample.Account.Id;
         bool previous = changingSelection;
@@ -236,11 +241,14 @@ public partial class MainWindow : Window
         var tokens = new Dictionary<string, string>(pageTokens);
         if (navigation)
         {
+            mailViewVersion++;
             readRequest?.Cancel();
-            ClearReading();
             changingSelection = true;
             rows.Clear();
             changingSelection = false;
+            selectionAnchor = selectionLead = null;
+            ResetSwipe();
+            ClearReading();
             pageTokens.Clear();
         }
         MoreButton.IsEnabled = false;
@@ -252,7 +260,7 @@ public partial class MainWindow : Window
         }
 
         var query = new MailQuery(search.Length > 0 && folder != MailFolder.Label ? MailFolder.Search : folder,
-            folder == MailFolder.Inbox && CategoryList.SelectedIndex > 0 ? CategoryList.SelectedItem as string : null,
+            folder == MailFolder.Inbox && CategoryList.SelectedIndex > 0 ? (CategoryList.SelectedItem as NavItem)?.Title : null,
             selectedLabel?.Label?.Id, search);
         try
         {
@@ -333,14 +341,20 @@ public partial class MainWindow : Window
             if (mailLabels is not null)
                 labels[mailbox.Account.Id] = mailLabels;
         }
+        BindLabels(targets);
+    }
+
+    private void BindLabels(IEnumerable<IMailbox> targets)
+    {
         var entries = targets.SelectMany(mailbox => LabelsFor(mailbox).Where(label => !label.IsHidden)
             .OrderBy(label => label.Name, StringComparer.CurrentCultureIgnoreCase)
             .Select(label => MakeLabel(mailbox, label, accountId == UnifiedId))).ToArray();
+        bool previous = changingSelection;
         changingSelection = true;
         LabelList.ItemsSource = entries;
         LabelList.SelectedItem = entries.FirstOrDefault(item =>
             item.AccountId == selectedLabel?.AccountId && item.Label?.Id == selectedLabel?.Label?.Id);
-        changingSelection = false;
+        changingSelection = previous;
     }
 
     private IReadOnlyList<MailLabel> LabelsFor(IMailbox mailbox) => labels.GetValueOrDefault(mailbox.Account.Id) ?? [];
@@ -363,59 +377,131 @@ public partial class MainWindow : Window
     {
         var chips = LabelsFor(mailbox).Where(label => conversation.LabelIds.Contains(label.Id))
             .Select(label => MakeLabel(mailbox, label, false)).ToArray();
-        return new(mailbox, conversation, accountId == UnifiedId, chips);
+        return new(mailbox, conversation, accountId == UnifiedId, chips, GetAccountAccent(mailbox.Account));
     }
 
-    private static NavItem MakeLabel(IMailbox mailbox, MailLabel label, bool showAccount)
+    private NavItem MakeLabel(IMailbox mailbox, MailLabel label, bool showAccount)
     {
         string display = showAccount ? $"{label.Name} · {mailbox.Account.Address}" : label.Name;
         return new(display, "\uE8EC", AccountId: mailbox.Account.Id, Label: label,
-            Description: $"{label.Name} · {mailbox.Account.Address}");
+            Description: $"{label.Name} · {mailbox.Account.Address}", Accent: GetLabelAccent(mailbox.Account, label));
     }
 
     private void UpdateRows(IReadOnlyList<ThreadRow> next)
     {
-        var oldKey = (ThreadList.SelectedItem as ThreadRow)?.Key;
-        var oldIndex = ThreadList.SelectedIndex;
+        var oldRows = rows.ToArray();
+        var oldKeys = SelectedRows().Select(item => item.Key).ToHashSet();
+        var oldIndex = Array.FindIndex(oldRows, item => item.Key == selectionLead);
+        if (oldIndex < 0)
+            oldIndex = ThreadList.SelectedIndex;
+        ResetSwipe();
         changingSelection = true;
+        var nextKeys = next.Select(row => row.Key).ToHashSet();
+        for (int index = rows.Count - 1; index >= 0; index--)
+            if (!nextKeys.Contains(rows[index].Key))
+                rows.RemoveAt(index);
         for (int index = 0; index < next.Count; index++)
         {
             var item = next[index];
-            if (index < rows.Count && rows[index].Key == item.Key)
+            if (index >= rows.Count || rows[index].Key != item.Key)
             {
-                if (rows[index].Conversation != item.Conversation || !rows[index].Labels.SequenceEqual(item.Labels))
-                    rows[index] = item;
-                continue;
+                int previousIndex = FindRow(item.Key);
+                if (previousIndex >= 0)
+                    rows.Move(previousIndex, index);
+                else
+                    rows.Insert(index, item);
             }
-            int old = rows.ToList().FindIndex(index, row => row.Key == item.Key);
-            if (old >= 0)
-            {
-                rows.Move(old, index);
+            if (!SameRow(rows[index], item))
                 rows[index] = item;
-            }
-            else
-                rows.Insert(index, item);
         }
-        while (rows.Count > next.Count)
-            rows.RemoveAt(rows.Count - 1);
-        var selected = rows.FirstOrDefault(row => row.Key == oldKey);
-        if (selected is null && rows.Count > 0)
-            selected = rows[Math.Clamp(oldIndex, 0, rows.Count - 1)];
-        ThreadList.SelectedItem = selected;
+        var retained = rows.Where(row => oldKeys.Contains(row.Key)).ToArray();
+        if (retained.Length == 0 && rows.Count > 0 && (oldKeys.Count > 0 || oldRows.Length == 0))
+        {
+            var now = rows.ToDictionary(row => row.Key);
+            var neighbor = oldRows.Skip(oldIndex + 1).Concat(oldRows.Take(Math.Max(0, oldIndex)).Reverse())
+                .Select(row => now.GetValueOrDefault(row.Key)).FirstOrDefault(row => row is not null);
+            retained = [neighbor ?? rows[Math.Clamp(oldIndex, 0, rows.Count - 1)]];
+        }
+        RestoreSelection(retained);
         changingSelection = false;
-        if (selected?.Key != oldKey || selected is null)
-            _ = ReadThread(selected, markRead: false);
-        else if (currentConversation is { } open && selected.Conversation.Date > open.Date
-            && selected.Conversation.DraftId is null)
-            _ = ReadThread(selected, markRead: false);
-        else
-            UpdateToolbar();
+        _ = UpdateReadingSelection(markRead: false);
     }
+
+    private static bool SameRow(ThreadRow left, ThreadRow right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        var old = left.Conversation;
+        var next = right.Conversation;
+        return old with { LabelIds = next.LabelIds, FullyAppliedLabelIds = next.FullyAppliedLabelIds } == next
+            && old.LabelIds.SequenceEqual(next.LabelIds)
+            && (old.FullyAppliedLabelIds ?? []).SequenceEqual(next.FullyAppliedLabelIds ?? [])
+            && left.ShowAccount == right.ShowAccount && SameBrush(left.AccountAccent, right.AccountAccent)
+            && left.Labels.Count == right.Labels.Count && left.Labels.Zip(right.Labels).All(pair =>
+                pair.First.Label == pair.Second.Label && SameBrush(pair.First.IconBrush, pair.Second.IconBrush));
+    }
+
+    private static bool SameBrush(Brush first, Brush second) => ReferenceEquals(first, second)
+        || (first is SolidColorBrush left && second is SolidColorBrush right && left.Color == right.Color);
 
     private async void ThreadChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!changingSelection)
-            await ReadThread(ThreadList.SelectedItem as ThreadRow, markRead: true);
+        if (changingSelection)
+            return;
+        ResetSwipe();
+        var selected = SelectedRows();
+        if (!selected.Any(row => row.Key == selectionLead))
+            selectionLead = (e.AddedItems.OfType<ThreadRow>().LastOrDefault() ?? selected.LastOrDefault())?.Key;
+        if (selectionAnchor is null || selected.Length < 2)
+            selectionAnchor = selectionLead;
+        await UpdateReadingSelection(markRead: false);
+    }
+
+    private void RestoreSelection(IReadOnlyList<ThreadRow> selected)
+    {
+        var keys = selected.Select(row => row.Key).ToHashSet();
+        if (!keys.Contains(selectionLead ?? ""))
+            selectionLead = selected.FirstOrDefault()?.Key;
+        if (!keys.Contains(selectionAnchor ?? ""))
+            selectionAnchor = selectionLead;
+        if (SelectedRows().Select(row => row.Key).ToHashSet().SetEquals(keys))
+            return;
+        foreach (var item in ThreadList.SelectedItems.OfType<ThreadRow>().ToArray())
+            if (!selected.Contains(item))
+                ThreadList.SelectedItems.Remove(item);
+        foreach (var item in selected)
+            if (!ThreadList.SelectedItems.Contains(item))
+                ThreadList.SelectedItems.Add(item);
+    }
+
+    private async Task UpdateReadingSelection(bool markRead)
+    {
+        var selected = SelectedRows();
+        if (selected.Length != 1)
+        {
+            readRequest?.Cancel();
+            if (selected.Length > 1)
+            {
+                currentConversation = null;
+                readingKey = null;
+                ReadingPane.ShowStatus($"{selected.Length} conversations selected");
+            }
+            else
+                ClearReading();
+            UpdateToolbar();
+            return;
+        }
+
+        var row = selected[0];
+        if (row.Key != readingKey || (currentConversation is { } open &&
+            (row.Conversation.Date > open.Date || (markRead && row.Conversation.IsUnread))))
+        {
+            await ReadThread(row, markRead);
+            return;
+        }
+        if (currentConversation is not null)
+            ReadingPane.SetConversationLabels(row.Labels.Select(label => label.Pill));
+        UpdateToolbar();
     }
 
     private async Task ReadThread(ThreadRow? row, bool markRead)
@@ -425,6 +511,7 @@ public partial class MainWindow : Window
         readRequest = request;
         var ct = request.Token;
         currentConversation = null;
+        readingKey = row?.Key;
         UpdateToolbar();
         try
         {
@@ -442,15 +529,17 @@ public partial class MainWindow : Window
             var conversation = await row.Mailbox.GetConversationAsync(row.Conversation.Id, ct);
             ct.ThrowIfCancellationRequested();
             currentConversation = conversation;
-            ReadingPane.ShowConversation(conversation, row.Mailbox);
+            ReadingPane.ShowConversation(conversation, row.Mailbox, row.AccountAccent,
+                row.Labels.Select(label => label.Pill), darkAppearance);
             CollectRecipients(row.Mailbox, conversation);
             if (markRead && conversation.IsUnread)
             {
                 // Finish this explicit read even if the user opens another conversation first.
                 await row.Mailbox.ApplyAsync(conversation, MailAction.MarkRead, lifetime.Token);
-                ReplaceRow(row.Key, item => item with { IsUnread = false });
-                if (ThreadList.SelectedItem is ThreadRow current && current.Key == row.Key)
-                    currentConversation = conversation with { IsUnread = false };
+                if (rows.Any(item => item.Key == row.Key))
+                    ApplyConfirmedRows(new HashSet<string> { row.Key }, item => WithAction(item, MailAction.MarkRead));
+                if (readingKey == row.Key && currentConversation is not null)
+                    currentConversation = WithAction(conversation, MailAction.MarkRead);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -459,7 +548,10 @@ public partial class MainWindow : Window
             if (!ct.IsCancellationRequested)
             {
                 if (currentConversation is null)
+                {
+                    readingKey = null;
                     ReadingPane.ShowStatus("Couldn’t open this conversation", FriendlyError(error));
+                }
                 else
                     StatusText.Text = FriendlyError(error);
             }
@@ -476,64 +568,99 @@ public partial class MainWindow : Window
 
     private void ClearReading()
     {
+        readingKey = null;
         currentConversation = null;
         ReadingPane.ShowConversation(null, null);
         UpdateToolbar();
     }
 
-    private void ReplaceRow(string key, Func<MailConversation, MailConversation> change)
-    {
-        int index = rows.ToList().FindIndex(item => item.Key == key);
-        if (index < 0)
-            return;
-        var row = rows[index];
-        bool isSelected = ThreadList.SelectedItem is ThreadRow selected && selected.Key == key;
-        changingSelection = true;
-        rows[index] = MakeRow(row.Mailbox, change(row.Conversation));
-        if (isSelected)
-            ThreadList.SelectedIndex = index;
-        changingSelection = false;
-    }
-
     private void UpdateToolbar()
     {
-        var row = ThreadList.SelectedItem as ThreadRow;
-        var conversation = row?.Conversation;
-        bool isDraft = conversation?.DraftId is not null;
-        ReadingToolbar.IsEnabled = row is not null && !changingThread && (isDraft || readRequest is null);
-        EditDraftButton.Visibility = isDraft ? Visibility.Visible : Visibility.Collapsed;
+        var selected = SelectedRows();
+        var regular = selected.Where(row => row.Conversation.DraftId is null).ToArray();
+        bool isDraft = selected.Length != 0 && regular.Length == 0;
+        bool willArchive = regular.Any(row => row.Conversation.IsInInbox);
+        bool inTrash = regular.Length > 0 && regular.All(row => row.Conversation.IsTrashed);
+        bool sameAccount = regular.Select(row => row.Mailbox.Account.Id).Distinct().Count() == 1;
+        ReadingToolbar.IsEnabled = selected.Length != 0 && !changingThread;
+        EditDraftButton.Visibility = isDraft && selected.Length == 1 ? Visibility.Visible : Visibility.Collapsed;
         ApplyLabelsButton.Visibility = MoveButton.Visibility = StarButton.Visibility =
             UnreadButton.Visibility = ArchiveButton.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
-        ArchiveButton.Content = conversation?.IsInInbox == true ? "Archive" : "Move to Inbox";
-        ArchiveButton.IsEnabled = conversation?.IsTrashed != true;
-        StarButton.Content = conversation?.IsStarred == true ? "Unstar" : "Star";
-        UnreadButton.Content = conversation?.IsUnread == true ? "Mark read" : "Mark unread";
-        TrashButton.Content = isDraft ? "Delete draft" : conversation?.IsTrashed == true ? "Restore" : "Trash";
+        ArchiveButton.Content = willArchive ? "Archive" : "Move to Inbox";
+        ArchiveButton.IsEnabled = regular.Any(row => !row.Conversation.IsTrashed);
+        StarButton.Content = regular.Length > 0 && regular.All(row => row.Conversation.IsStarred) ? "Unstar" : "Star";
+        UnreadButton.Content = regular.Any(row => row.Conversation.IsUnread) ? "Mark read" : "Mark unread";
+        TrashButton.Content = isDraft ? "Delete draft" : inTrash ? "Restore" : "Trash";
+        TrashButton.IsEnabled = !isDraft || selected.Length == 1;
+        ApplyLabelsButton.IsEnabled = sameAccount;
+        MoveButton.IsEnabled = sameAccount && regular.All(row => !row.Conversation.IsTrashed);
+        bool canReply = selected.Length == 1 && currentConversation?.Messages is { Count: > 0 } && !isDraft;
+        ReplyButton.IsEnabled = ReplyAllButton.IsEnabled = ForwardButton.IsEnabled = canReply;
+        ReplyButton.Visibility = ReplyAllButton.Visibility = ForwardButton.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static string FriendlyError(Exception error) => error is OperationCanceledException
         ? "The request timed out. Try again."
         : error.Message;
 
-    private sealed record NavItem(string Title, string Glyph, MailFolder? Folder = null,
-        string? AccountId = null, MailLabel? Label = null, string? Description = null)
+    private IEnumerable<NavItem> FolderItems() => Folders.Select(item => item with { Accent = GetFolderAccent(item.Folder!.Value) }).ToArray();
+
+    private IEnumerable<NavItem> CategoryItems()
     {
-        public Brush IconBrush
-        {
-            get
-            {
-                if (Label?.Color is { } color)
-                {
-                    try { return new SolidColorBrush((Color)ColorConverter.ConvertFromString(color)); }
-                    catch (FormatException) { }
-                }
-                return (Brush)Application.Current.FindResource(Label is null ? "MutedBrush" : "AccentBrush");
-            }
-        }
+        string[] glyphs = ["\uE8FD", "\uE715", "\uE716", "\uE8EC", "\uEA8F", "\uE8BD"];
+        return Categories.Select((category, index) => new NavItem(category, glyphs[index], Accent: GetCategoryAccent(category))).ToArray();
     }
 
-    private sealed record ThreadRow(IMailbox Mailbox, MailConversation Conversation, bool ShowAccount, IReadOnlyList<NavItem> Labels)
+    private void RefreshAppearanceBindings()
     {
+        bool previous = changingSelection;
+        changingSelection = true;
+        int category = CategoryList.SelectedIndex;
+        int selectedFolder = FolderList.SelectedIndex;
+        PopulateAccounts();
+        FolderList.ItemsSource = FolderItems();
+        FolderList.SelectedIndex = selectedFolder;
+        CategoryList.ItemsSource = CategoryItems();
+        CategoryList.SelectedIndex = category;
+        BindLabels(VisibleMailboxes);
+        changingSelection = previous;
+        UpdateRows(rows.Select(row => MakeRow(row.Mailbox, row.Conversation)).ToArray());
+        if (SelectedRows() is [var row])
+            ReadingPane.SetAppearance(row.AccountAccent, darkAppearance);
+    }
+
+    private sealed record NavItem(string Title, string Glyph, MailFolder? Folder = null,
+        string? AccountId = null, MailLabel? Label = null, string? Description = null, Brush? Accent = null)
+    {
+        public Brush IconBrush => Accent ?? (Brush)Application.Current.FindResource("MutedBrush");
+        public Brush ChipBackground => AccountColors.BadgeBackground(IconBrush, solid: Label?.Color is not null);
+        public Brush ChipForeground => AccountColors.BadgeForeground(ChipBackground, Label?.TextColor);
+        public LabelPill Pill => new(Title, ChipBackground, ChipForeground);
+    }
+
+    private sealed class ThreadRow(IMailbox mailbox, MailConversation conversation, bool showAccount,
+        IReadOnlyList<NavItem> labels, Brush accountAccent) : INotifyPropertyChanged
+    {
+        private string? revealedAction;
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public IMailbox Mailbox { get; } = mailbox;
+        public MailConversation Conversation { get; } = conversation;
+        public bool ShowAccount { get; } = showAccount;
+        public IReadOnlyList<NavItem> Labels { get; } = labels;
+        public Brush AccountAccent { get; } = accountAccent;
+
+        public string? RevealedAction
+        {
+            get => revealedAction;
+            set
+            {
+                if (revealedAction == value)
+                    return;
+                revealedAction = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(RevealedAction)));
+            }
+        }
+
         public string Key => $"{Mailbox.Account.Id}/{Conversation.DraftId ?? Conversation.Id}";
         public string Sender => string.IsNullOrWhiteSpace(Conversation.Sender) ? "(Unknown sender)" : Conversation.Sender;
         public string Subject => string.IsNullOrWhiteSpace(Conversation.Subject) ? "(No subject)" : Conversation.Subject;

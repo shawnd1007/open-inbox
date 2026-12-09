@@ -42,14 +42,18 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <Label Content="_From" Style="{StaticResource FieldLabel}" Target="{Binding ElementName=SenderBox}"/>
-            <ComboBox x:Name="SenderBox" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,3" MinHeight="28"
-                      SelectionChanged="SenderChanged" AutomationProperties.Name="From address">
-                <ComboBox.ItemTemplate>
-                    <DataTemplate>
-                        <TextBlock Text="{Binding Account.Address}"/>
-                    </DataTemplate>
-                </ComboBox.ItemTemplate>
-            </ComboBox>
+            <DockPanel Grid.Column="1" Grid.ColumnSpan="2" Margin="0,3">
+                <Ellipse x:Name="SenderAccent" DockPanel.Dock="Left" Width="8" Height="8" Margin="0,0,8,0"
+                         VerticalAlignment="Center" Fill="{DynamicResource AccentBrush}" IsHitTestVisible="False"/>
+                <ComboBox x:Name="SenderBox" MinHeight="28" SelectionChanged="SenderChanged"
+                          AutomationProperties.Name="From address">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Account.Address}"/>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+            </DockPanel>
             <Label Grid.Row="1" Content="_To" Style="{StaticResource FieldLabel}" Target="{Binding ElementName=ToBox}"/>
             <TextBox x:Name="ToBox" Grid.Row="1" Grid.Column="1" Style="{StaticResource AddressField}"
                      AutomationProperties.Name="To address" TextChanged="AddressChanged" GotKeyboardFocus="AddressFocused"
@@ -67,7 +71,7 @@
             <TextBox x:Name="BccBox" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource AddressField}"
                      AutomationProperties.Name="Bcc address" TextChanged="AddressChanged" GotKeyboardFocus="AddressFocused"
                      SelectionChanged="AddressSelectionChanged" LostKeyboardFocus="AddressUnfocused" PreviewKeyDown="AddressKeyDown"/>
-            <Label Grid.Row="4" Content="_Subject" Style="{StaticResource FieldLabel}"
+            <Label Grid.Row="4" Content="S_ubject" Style="{StaticResource FieldLabel}"
                    Target="{Binding ElementName=SubjectBox}"/>
             <TextBox x:Name="SubjectBox" Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource AddressField}"
                      AutomationProperties.Name="Subject"/>
@@ -105,11 +109,12 @@
                        Foreground="{DynamicResource MutedBrush}" AutomationProperties.LiveSetting="Polite"/>
             <DockPanel Grid.Row="1" LastChildFill="False">
                 <Button x:Name="SendButton" DockPanel.Dock="Left" Content="_Send" MinWidth="90" Click="SendClicked"
-                        Style="{DynamicResource PrimaryButton}" ToolTip="Send (Ctrl+Enter)"/>
+                        Style="{DynamicResource PrimaryButton}" ToolTip="Send (Ctrl+Enter or Alt+S)"
+                        AutomationProperties.AcceleratorKey="Ctrl+Enter or Alt+S"/>
                 <Button x:Name="AttachButton" DockPanel.Dock="Left" Content="Attach files" Margin="7,0,0,0"
                         Style="{DynamicResource QuietButton}" Click="AttachClicked"/>
                 <Button x:Name="SaveButton" DockPanel.Dock="Right" Content="Save draft" Click="SaveClicked"
-                        ToolTip="Save draft (Ctrl+S)"/>
+                        ToolTip="Save draft (Ctrl+S)" AutomationProperties.AcceleratorKey="Ctrl+S"/>
             </DockPanel>
         </Grid>
     </Grid>

@@ -1,6 +1,14 @@
 # Open Inbox for Windows
 
-Open `OpenInbox.exe` on Windows 10 or 11. The portable build includes the .NET desktop runtime. **Sample Mailbox** opens with fictional mail when there are no connected accounts. Sample drafts, sent messages, and labels reset when the app closes.
+Open `OpenInbox-Windows-x64.exe` on Windows 10 or 11. The portable build includes the .NET desktop runtime. **Sample Mailbox** opens with fictional mail when there are no connected accounts. Sample drafts, sent messages, and labels reset when the app closes. [Download the Windows preview](https://github.com/shawnd1007/open-inbox/releases/tag/windows-v0.1.1)
+
+## Use the mailbox
+
+- Open **Settings → Account colors** to set an accent for each Gmail account. Open Inbox follows the Windows light or dark app preference.
+- Use **Ctrl+A** to select all loaded conversations or **Ctrl-click** and **Shift-click** to build a selection. The toolbar applies supported actions to the selection. Move and Labels require that the selection be in one account.
+- Drag a conversation row left to show **Archive** or right to show its read/unread action. Press **F1** or select the **?** button for keyboard help.
+
+[Windows keyboard shortcuts](Windows-keyboard-shortcuts.md) · [Windows changelog](Windows-changelog.md)
 
 ## Connect Gmail
 

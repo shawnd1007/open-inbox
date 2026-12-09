@@ -1,5 +1,7 @@
 # Changelog
 
+[Windows release history](docs/Windows-changelog.md)
+
 ## Unreleased
 
 ### Added

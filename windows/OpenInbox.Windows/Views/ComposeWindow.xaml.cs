@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace OpenInbox.Windows.Views;
@@ -22,6 +23,7 @@ public partial class ComposeWindow : Window
     private readonly IMailbox initialMailbox;
     private readonly bool lockAccount;
     private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> suggestions;
+    private readonly Func<MailAccount, Brush>? accountAccent;
     private readonly List<MailAttachment> attachments;
     private MailDraft original;
     private string originalAccountId;
@@ -31,11 +33,12 @@ public partial class ComposeWindow : Window
     private bool acceptingSuggestion;
 
     public ComposeWindow(IReadOnlyList<IMailbox> mailboxes, IMailbox selected, MailDraft initial, bool lockAccount,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? suggestions = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? suggestions = null, Func<MailAccount, Brush>? accountAccent = null)
     {
         initialMailbox = selected;
         this.lockAccount = lockAccount;
         this.suggestions = suggestions ?? new Dictionary<string, IReadOnlyList<string>>();
+        this.accountAccent = accountAccent;
         original = initial;
         originalAccountId = selected.Account.Id;
         attachments = initial.Attachments?.ToList() ?? [];
@@ -56,11 +59,13 @@ public partial class ComposeWindow : Window
         SetCopyVisibility(initial.Cc.Length > 0 || initial.Bcc.Length > 0);
         initialized = true;
         original = CurrentDraft();
+        RefreshSenderAccent();
         RefreshAttachments();
         UpdateControls();
         if (selected.Account.IsSample)
         {
-            SendButton.Content = "Simulate send";
+            SendButton.Content = "_Simulate send";
+            SendButton.ToolTip = "Simulate send (Ctrl+Enter or Alt+S)";
             SetState("Sample mailbox. Drafts and simulated sends stay on this device for this session.");
         }
     }
@@ -68,6 +73,12 @@ public partial class ComposeWindow : Window
     public event Action? MailChanged;
     public string? DraftId => original.Id;
     public string AccountId => SelectedMailbox.Account.Id;
+
+    public void RefreshSenderAccent()
+    {
+        if (accountAccent is not null)
+            SenderAccent.Fill = accountAccent(SelectedMailbox.Account);
+    }
 
     private IMailbox SelectedMailbox => SenderBox.SelectedItem as IMailbox ?? initialMailbox;
 
@@ -106,23 +117,26 @@ public partial class ComposeWindow : Window
         Grid.SetColumnSpan(ToBox, visible ? 2 : 1);
     }
 
-    private void ComposeKeyDown(object sender, KeyEventArgs e)
+    private async void ComposeKeyDown(object sender, KeyEventArgs e)
     {
-        if ((Keyboard.Modifiers & ModifierKeys.Control) == 0)
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var modifiers = Keyboard.Modifiers;
+        if (modifiers == ModifierKeys.Control && key == Key.W)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+                Close();
+            return;
+        }
+        var save = modifiers == ModifierKeys.Control && key == Key.S;
+        var send = (modifiers == ModifierKeys.Control && key == Key.Enter) ||
+                   (modifiers == ModifierKeys.Alt && key == Key.S);
+        if (!save && !send)
             return;
 
-        if (e.Key == Key.S)
-        {
-            e.Handled = true;
-            if (SaveButton.IsEnabled)
-                SaveClicked(SaveButton, new RoutedEventArgs());
-        }
-        else if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            if (SendButton.IsEnabled)
-                SendClicked(SendButton, new RoutedEventArgs());
-        }
+        e.Handled = true;
+        if (!e.IsRepeat && (send ? SendButton.IsEnabled : SaveButton.IsEnabled))
+            await SubmitAsync(send);
     }
 
     private void WindowClosing(object? sender, CancelEventArgs e)
@@ -326,6 +340,7 @@ public partial class ComposeWindow : Window
         if (!initialized)
             return;
 
+        RefreshSenderAccent();
         SuggestionPopup.IsOpen = false;
         UpdateControls();
     }
