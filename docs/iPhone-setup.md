@@ -28,4 +28,6 @@ Open **OpenInbox-iOS.xcodeproj** in Xcode and run the **OpenInboxMobile** scheme
 
 Gmail refreshes when you open the app. You can also pull down in the inbox to refresh. Keep Gmail’s iPhone notifications enabled to receive new-mail alerts on the Lock Screen. Open Inbox stores the sign-in in the iPhone Keychain and loads remote images only when you choose **Load Images** for a message.
 
+**Compose** opens above the mailbox. Replies, forwards, and draft edits open inside the conversation above the message you selected. You can scroll to read the original while keeping your draft open.
+
 When composing, tap the plus button next to **To**, **Cc**, or **Bcc** to choose an email address in the iPhone Contacts picker. Open Inbox receives the address you select.

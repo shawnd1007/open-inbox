@@ -6,13 +6,18 @@ struct MobileThreadView: View {
     @ObservedObject var mailbox: GmailMailbox
     let authentication: GoogleOAuth
     let onAction: (MobileMailAction, MobileConversation) -> Void
-    let onCompose: (MobileComposeRequest) -> Void
+    @Binding var composeDraft: MobileInlineDraft?
+    let onComposeComplete: (ComposeSession.Operation) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thread: GmailThread?
     @State private var loadError: String?
     @State private var actionError: ReaderError?
     @State private var retry = 0
+    @State private var messageExpansion: [String: Bool] = [:]
+    @State private var draftReveal = 0
+    @State private var composeRefresh: ComposeRefresh?
     @State private var readerUnread: Bool?
     @State private var changingReadStatus = false
     @State private var downloading: GmailAttachment?
@@ -51,6 +56,9 @@ struct MobileThreadView: View {
             ToolbarItem(placement: .topBarTrailing) { conversationMenu }
         }
         .task(id: retry) { await openConversation() }
+        .task(id: composeRefresh) {
+            if let composeRefresh { await refreshAfterCompose(composeRefresh.operation) }
+        }
         .task(id: downloading) {
             if let downloading { await prepareAttachment(downloading) }
         }
@@ -98,32 +106,78 @@ struct MobileThreadView: View {
     }
 
     private func conversation(_ messages: [ReaderMessage]) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                subjectHeader(count: messages.count)
-                ForEach(messages) { message in
-                    MobileMessageCard(
-                        message: message, initiallyExpanded: message.id == messages.last?.id,
-                        earlierSenders: Set(messages.prefix { $0.id != message.id }.compactMap(\.senderEmail)).sorted(),
-                        fetchInline: gmailRow.map { row in
-                            { try await mailbox.download($0, for: row.account, with: authentication) }
-                        },
-                        fetchHTML: gmailRow.map { row in
-                            { try await mailbox.downloadBody($0, for: row.account, with: authentication) }
-                        },
-                        downloading: downloading,
-                        share: { downloading = $0 },
-                        compose: { compose($0, messageID: message.id) },
-                        isDraft: thread?.messages.first { $0.id == message.id }?.labelIDs.contains("DRAFT") == true
-                    )
+        let draft = composeDraft
+        let anchor = draft?.request.anchorMessageID.flatMap { id in
+            messages.contains { $0.id == id } ? id : nil
+        }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    subjectHeader(count: messages.count)
+                    if let draft, anchor == nil {
+                        inlineEditor(draft)
+                            .id(ThreadScrollTarget.detachedEditor)
+                    }
+                    ForEach(messages) { message in
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let draft, anchor == message.id { inlineEditor(draft) }
+                            messageCard(message, in: messages)
+                        }
+                        .id(ThreadScrollTarget.message(message.id))
+                    }
+                }
+                .frame(maxWidth: 680)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .accessibilityLabel("Conversation messages")
+            .task(id: DraftPlacement(draftID: draft?.id, anchor: anchor, reveal: draftReveal)) {
+                guard draft != nil else { return }
+                if let anchor { messageExpansion[anchor] = true }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(anchor.map(ThreadScrollTarget.message) ?? .detachedEditor, anchor: .top)
                 }
             }
-            .frame(maxWidth: 680)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
-            .frame(maxWidth: .infinity)
         }
-        .accessibilityLabel("Conversation messages")
+    }
+
+    private func messageCard(_ message: ReaderMessage, in messages: [ReaderMessage]) -> some View {
+        MobileMessageCard(
+            message: message,
+            expanded: Binding(
+                get: { messageExpansion[message.id] ?? (message.id == messages.last?.id) },
+                set: { messageExpansion[message.id] = $0 }
+            ),
+            earlierSenders: Set(messages.prefix { $0.id != message.id }.compactMap(\.senderEmail)).sorted(),
+            fetchInline: gmailRow.map { row in
+                { try await mailbox.download($0, for: row.account, with: authentication) }
+            },
+            fetchHTML: gmailRow.map { row in
+                { try await mailbox.downloadBody($0, for: row.account, with: authentication) }
+            },
+            downloading: downloading,
+            share: { downloading = $0 },
+            compose: { compose($0, messageID: message.id) },
+            isDraft: thread?.messages.first { $0.id == message.id }?.labelIDs.contains("DRAFT") == true
+        )
+    }
+
+    private func inlineEditor(_ draft: MobileInlineDraft) -> some View {
+        MobileComposeView(
+            draft: draft, mailbox: mailbox, authentication: authentication,
+            onClose: {
+                if composeDraft?.id == draft.id { composeDraft = nil }
+            },
+            onComplete: { operation in
+                onComposeComplete(operation)
+                if gmailRow != nil { composeRefresh = ComposeRefresh(operation: operation) }
+            }
+        )
+        .id(draft.id)
     }
 
     private func subjectHeader(count: Int) -> some View {
@@ -181,12 +235,14 @@ struct MobileThreadView: View {
                 actionButton("Move to Trash", icon: "trash", action: .trash)
             }
             Spacer(minLength: 8)
-            if let lastMessageID {
+            if let messageID = lastMessageID ?? composeDraft?.request.anchorMessageID {
                 let editingDraft = thread?.messages.last?.labelIDs.contains("DRAFT") == true
+                let hasLocalDraft = composeDraft != nil
                 Button {
-                    compose(editingDraft ? .editDraft : .reply, messageID: lastMessageID)
+                    compose(editingDraft ? .editDraft : .reply, messageID: messageID)
                 } label: {
-                    Label(editingDraft ? "Edit Draft" : "Reply", systemImage: editingDraft ? "square.and.pencil" : "arrowshape.turn.up.left")
+                    Label(hasLocalDraft ? "Resume Draft" : (editingDraft ? "Edit Draft" : "Reply"),
+                          systemImage: hasLocalDraft || editingDraft ? "square.and.pencil" : "arrowshape.turn.up.left")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                         .padding(.horizontal, 8)
@@ -195,6 +251,7 @@ struct MobileThreadView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(MobileTheme.accent)
+                .accessibilityIdentifier("mobile.thread.reply")
             }
         }
         .padding(.horizontal, 16)
@@ -293,13 +350,32 @@ struct MobileThreadView: View {
     }
 
     private func compose(_ action: MobileComposeAction, messageID: String) {
+        if composeDraft != nil {
+            draftReveal += 1
+            return
+        }
+        let request: MobileComposeRequest
         switch item {
         case .sample(let sample):
             guard let message = sample.messages.first(where: { $0.id == messageID }) else { return }
-            onCompose(.sample(action, thread: sample, message: message))
+            request = .sample(action, thread: sample, message: message)
         case .gmail(let row):
             guard let thread, let message = thread.messages.first(where: { $0.id == messageID }) else { return }
-            onCompose(.gmail(action, thread: thread, message: message, account: row.account))
+            request = .gmail(action, thread: thread, message: message, account: row.account)
+        }
+        composeDraft = MobileInlineDraft(request: request)
+    }
+
+    private func refreshAfterCompose(_ operation: ComposeSession.Operation) async {
+        guard let row = gmailRow else { return }
+        do {
+            let result = try await mailbox.open(row, with: authentication)
+            try Task.checkCancellation()
+            thread = result
+        } catch {
+            guard !Task.isCancelled else { return }
+            let title = operation == .send ? "Message sent. Couldn’t refresh conversation." : "Draft saved. Couldn’t refresh conversation."
+            actionError = ReaderError(title: title, message: error.localizedDescription)
         }
     }
 
@@ -349,11 +425,27 @@ struct MobileThreadView: View {
         let title: String
         let message: String
     }
+
+    private enum ThreadScrollTarget: Hashable {
+        case message(String)
+        case detachedEditor
+    }
+
+    private struct DraftPlacement: Equatable {
+        let draftID: UUID?
+        let anchor: String?
+        let reveal: Int
+    }
+
+    private struct ComposeRefresh: Equatable {
+        let id = UUID()
+        let operation: ComposeSession.Operation
+    }
 }
 
 private struct MobileMessageCard: View {
     let message: ReaderMessage
-    let initiallyExpanded: Bool
+    @Binding var expanded: Bool
     let earlierSenders: [String]
     let fetchInline: ((GmailAttachment) async throws -> Data)?
     let fetchHTML: ((GmailHTMLPart) async throws -> String)?
@@ -362,22 +454,21 @@ private struct MobileMessageCard: View {
     let compose: (MobileComposeAction) -> Void
     let isDraft: Bool
 
-    @State private var expansion: Bool?
     @State private var showsDetails = false
 
-    private var expanded: Bool { expansion ?? initiallyExpanded }
     private var sender: String { message.isOutgoing ? "You" : message.sender }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .top, spacing: 5) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { expansion = !expanded }
+                    withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
                 } label: {
                     header
                 }
                 .buttonStyle(.plain)
                 .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                .accessibilityIdentifier("mobile.message.\(message.id)")
                 if expanded { messageMenu }
             }
             if expanded {
@@ -458,6 +549,7 @@ private struct MobileMessageCard: View {
         }
         .tint(MobileTheme.accent)
         .accessibilityLabel("Message Actions")
+        .accessibilityIdentifier("mobile.message.actions.\(message.id)")
     }
 
     private var details: some View {

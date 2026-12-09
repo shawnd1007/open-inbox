@@ -16,7 +16,9 @@ struct MobileInboxView: View {
     @FocusState private var searchFocused: Bool
     @State private var path: [MobileConversation] = []
     @State private var preferences: Preferences?
-    @State private var compose: MobileComposeRequest?
+    @State private var compose: MobileInlineDraft?
+    @State private var threadDrafts: [MobileConversation.ID: MobileInlineDraft] = [:]
+    @State private var composeJump = 0
     @State private var labeling: MobileConversation?
     @State private var reload = 0
     @State private var error: String?
@@ -45,7 +47,11 @@ struct MobileInboxView: View {
                     mailbox: mailbox,
                     authentication: authentication,
                     onAction: apply(_:to:),
-                    onCompose: { compose = $0 }
+                    composeDraft: Binding(
+                        get: { threadDrafts[item.id] },
+                        set: { threadDrafts[item.id] = $0 }
+                    ),
+                    onComposeComplete: { _ in reload += 1 }
                 )
                 .toolbar(.visible, for: .navigationBar)
             }
@@ -60,14 +66,6 @@ struct MobileInboxView: View {
             MobileLabelPicker(item: item, labels: labels(for: item)) { add, remove in
                 try await setLabels(on: item, add: add, remove: remove)
             }
-        }
-        .sheet(item: $compose) { request in
-            MobileComposeView(
-                request: request,
-                mailbox: mailbox,
-                authentication: authentication,
-                onComplete: { reload += 1 }
-            )
         }
         .alert("Mail couldn’t be updated", isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
@@ -207,68 +205,81 @@ struct MobileInboxView: View {
 
     private var inboxHeader: some View {
         VStack(alignment: .leading, spacing: 13) {
-            HStack {
-                Button {
-                    searchFocused = false
-                    preferences = .mailboxes
-                } label: {
-                    Label("Mailboxes", systemImage: "rectangle.stack")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(MobileTheme.surface, in: Capsule())
-                        .overlay { Capsule().strokeBorder(MobileTheme.border) }
+            if compose == nil {
+                inboxControls
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(query.isEmpty ? title : "Search")
+                        .font(.system(.largeTitle, design: .default, weight: .bold))
+                        .tracking(-1.2)
+                        .accessibilityAddTraits(.isHeader)
+                    Label(mailboxCaption, systemImage: isSample || isUnified ? "tray" : "circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(MobileTheme.accent)
-                Spacer(minLength: 10)
-                if authentication.accounts.isEmpty {
-                    Button {
-                        searchFocused = false
-                        preferences = .account
-                    } label: {
-                        Label("Connect Gmail", systemImage: "person.crop.circle.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(MobileTheme.accent)
-                } else {
-                    Button {
-                        searchFocused = false
-                        preferences = .account
-                    } label: {
-                        if isUnified {
-                            Image(systemName: "person.2.fill")
-                                .frame(width: 44, height: 44)
-                                .foregroundStyle(MobileTheme.accent)
-                                .background(MobileTheme.surface, in: RoundedRectangle(cornerRadius: 15))
-                                .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(MobileTheme.border) }
-                        } else {
-                            MobileAvatar(name: liveAccounts.first?.email ?? "Open Inbox", size: 44)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Account settings")
-                }
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(query.isEmpty ? title : "Search")
-                    .font(.system(.largeTitle, design: .default, weight: .bold))
-                    .tracking(-1.2)
-                    .accessibilityAddTraits(.isHeader)
-                Label(mailboxCaption, systemImage: isSample || isUnified ? "tray" : "circle.fill")
-                    .font(.subheadline.weight(.medium))
+                searchField
+                if showsCategories { categories }
+            } else {
+                Text(title)
+                    .font(.headline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
             }
-            searchField
-            if showsCategories { categories }
         }
         .padding(.horizontal, 19)
         .padding(.top, 8)
         .padding(.bottom, 12)
+    }
+
+    private var inboxControls: some View {
+        HStack {
+            Button {
+                searchFocused = false
+                preferences = .mailboxes
+            } label: {
+                Label("Mailboxes", systemImage: "rectangle.stack")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(MobileTheme.surface, in: Capsule())
+                    .overlay { Capsule().strokeBorder(MobileTheme.border) }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(MobileTheme.accent)
+            Spacer(minLength: 10)
+            if authentication.accounts.isEmpty {
+                Button {
+                    searchFocused = false
+                    preferences = .account
+                } label: {
+                    Label("Connect Gmail", systemImage: "person.crop.circle.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(MobileTheme.accent)
+            } else {
+                Button {
+                    searchFocused = false
+                    preferences = .account
+                } label: {
+                    if isUnified {
+                        Image(systemName: "person.2.fill")
+                            .frame(width: 44, height: 44)
+                            .foregroundStyle(MobileTheme.accent)
+                            .background(MobileTheme.surface, in: RoundedRectangle(cornerRadius: 15))
+                            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(MobileTheme.border) }
+                    } else {
+                        MobileAvatar(name: liveAccounts.first?.email ?? "Open Inbox", size: 44)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Account settings")
+            }
+        }
     }
 
     private var searchField: some View {
@@ -344,8 +355,36 @@ struct MobileInboxView: View {
     }
 
     private var messageList: some View {
+        ScrollViewReader { proxy in
+            inboxList
+                .task(id: composeJump) {
+                    guard composeJump > 0, let draft = compose else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, compose?.id == draft.id else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        proxy.scrollTo(draft.id, anchor: .top)
+                    }
+                }
+        }
+    }
+
+    private var inboxList: some View {
         let conversations = rows
         return List {
+            if let draft = compose {
+                MobileComposeView(
+                    draft: draft,
+                    mailbox: mailbox,
+                    authentication: authentication,
+                    onClose: {
+                        if compose?.id == draft.id { compose = nil }
+                    },
+                    onComplete: { _ in reload += 1 }
+                )
+                .modifier(MobileListRowStyle())
+                .id(draft.id)
+            }
+
             if !mailbox.errors.isEmpty, !isSample, mailbox.isShowing(liveRequest) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(mailbox.errors.joined(separator: "\n"), systemImage: "exclamationmark.circle")
@@ -429,9 +468,13 @@ struct MobileInboxView: View {
             }
             Spacer()
             Button {
-                compose = .newMessage(account: liveAccounts.first, sample: isSample)
+                searchFocused = false
+                if compose == nil {
+                    compose = MobileInlineDraft(request: .newMessage(account: liveAccounts.first, sample: isSample))
+                }
+                composeJump += 1
             } label: {
-                Label("Compose", systemImage: "square.and.pencil")
+                Label(compose == nil ? "Compose" : "Continue Draft", systemImage: "square.and.pencil")
                     .foregroundStyle(.white)
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 18)

@@ -45,6 +45,14 @@ struct MobileComposeRequest: Identifiable {
         }
     }
 
+    var anchorMessageID: String? {
+        switch source {
+        case .new: nil
+        case .gmail(_, _, let message, _): message.id
+        case .sample(_, _, let message): message.id
+        }
+    }
+
     var forwardsAttachments: Bool {
         if case .gmail(.forward, _, let message, _) = source { return message.hasAttachment }
         return false
@@ -149,80 +157,118 @@ struct MobileComposeRequest: Identifiable {
     }
 }
 
-struct MobileComposeView: View {
+@MainActor
+final class MobileInlineDraft: ObservableObject, Identifiable {
+    let id: UUID
     let request: MobileComposeRequest
-    let mailbox: GmailMailbox
-    let authentication: GoogleOAuth
-    let onComplete: () -> Void
+    @Published private(set) var session: ComposeSession?
+    @Published private(set) var preparationError: String?
+    @Published private(set) var completedOperation: ComposeSession.Operation?
+    @Published var showsCopies = false
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var session: ComposeSession?
-    @State private var failure: String?
+    private var preparation: Task<Void, Never>?
+    private var deliveredCompletion = false
 
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let session {
-                    MobileComposer(
-                        session: session, title: request.title, forwardsAttachments: request.forwardsAttachments
-                    )
-                } else if let failure {
-                    ContentUnavailableView {
-                        Label("Couldn’t Open Composer", systemImage: "envelope.badge")
-                    } description: {
-                        Text(failure)
-                    } actions: {
-                        Button("Close") { dismiss() }
-                    }
-                } else {
-                    ProgressView("Opening composer…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .background(MobileTheme.background)
-            .tint(MobileTheme.accent)
-        }
-        .presentationDragIndicator(.visible)
-        .task { await prepare() }
+    init(request: MobileComposeRequest) {
+        self.request = request
+        id = request.id
     }
 
-    @MainActor
-    private func prepare() async {
-        guard session == nil, failure == nil else { return }
-        do {
-            let prepared = try await request.prepare(mailbox: mailbox, authentication: authentication)
-            try Task.checkCancellation()
-            let directory = mailbox.recipientDirectory
-            if prepared.isSample { directory.loadSample(.demo) }
-            let editing = ComposeSession(
-                authentication: authentication, request: prepared, recipientDirectory: directory, onSave: {}
-            )
-            let finish = { [onComplete, dismiss] in
-                onComplete()
-                dismiss()
+    func prepare(mailbox: GmailMailbox, authentication: GoogleOAuth) {
+        guard session == nil, preparationError == nil, preparation == nil else { return }
+        preparation = Task { [weak self, request] in
+            defer { self?.preparation = nil }
+            do {
+                let prepared = try await request.prepare(mailbox: mailbox, authentication: authentication)
+                try Task.checkCancellation()
+                guard let self else { return }
+                let directory = mailbox.recipientDirectory
+                if prepared.isSample { directory.loadSample(.demo) }
+                let editing = ComposeSession(
+                    authentication: authentication, request: prepared, recipientDirectory: directory, onSave: {}
+                )
+                editing.didSend = { [weak self] in self?.completedOperation = .send }
+                editing.didSave = { [weak self] in self?.completedOperation = .save }
+                showsCopies = editing.hasCopyAddresses
+                session = editing
+            } catch is CancellationError {
+            } catch {
+                self?.preparationError = error.localizedDescription
             }
-            editing.didSend = finish
-            editing.didSave = finish
-            session = editing
-        } catch is CancellationError {
-        } catch {
-            failure = error.localizedDescription
+        }
+    }
+
+    func cancelPreparation() { preparation?.cancel() }
+
+    func takeCompletion() -> ComposeSession.Operation? {
+        guard !deliveredCompletion, let completedOperation else { return nil }
+        deliveredCompletion = true
+        return completedOperation
+    }
+}
+
+struct MobileComposeView: View {
+    @ObservedObject var draft: MobileInlineDraft
+    let mailbox: GmailMailbox
+    let authentication: GoogleOAuth
+    let onClose: () -> Void
+    let onComplete: (ComposeSession.Operation) -> Void
+
+    var body: some View {
+        Group {
+            if let session = draft.session {
+                MobileComposer(draft: draft, session: session, onClose: onClose)
+                    .id(draft.id)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(draft.request.title)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("compose-title")
+                        Spacer()
+                        Button("Close", systemImage: "xmark") {
+                            draft.cancelPreparation()
+                            onClose()
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .frame(width: 44, height: 44)
+                        .accessibilityIdentifier("compose-close")
+                    }
+                    if let error = draft.preparationError {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ProgressView("Opening composer…").font(.callout)
+                    }
+                }
+                .padding(14)
+            }
+        }
+        .background(MobileTheme.inset, in: RoundedRectangle(cornerRadius: 22))
+        .tint(MobileTheme.accent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compose-inline")
+        .task(id: draft.id) { draft.prepare(mailbox: mailbox, authentication: authentication) }
+        .onChange(of: draft.completedOperation, initial: true) { _, _ in
+            guard let operation = draft.takeCompletion() else { return }
+            onComplete(operation)
+            onClose()
         }
     }
 }
 
 private struct MobileComposer: View {
+    @ObservedObject var draft: MobileInlineDraft
     @ObservedObject var session: ComposeSession
     @ObservedObject private var directory: RecipientDirectory
-    let title: String
-    let forwardsAttachments: Bool
+    let onClose: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
     @ScaledMetric(relativeTo: .subheadline) private var labelWidth = 64
-    @State private var showCopies: Bool
     @State private var askToClose = false
-    @State private var showsProblem = false
     @State private var contactTarget: Field?
 
     private enum Field: Hashable {
@@ -238,48 +284,37 @@ private struct MobileComposer: View {
         }
     }
 
-    init(session: ComposeSession, title: String, forwardsAttachments: Bool) {
+    init(draft: MobileInlineDraft, session: ComposeSession, onClose: @escaping () -> Void) {
+        self.draft = draft
         self.session = session
         self.directory = session.recipientDirectory
-        self.title = title
-        self.forwardsAttachments = forwardsAttachments
-        _showCopies = State(initialValue: session.hasCopyAddresses)
+        self.onClose = onClose
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            VStack(spacing: 12) {
                 envelope
                 messageEditor
-                status
             }
-            .padding(16)
-            .disabled(session.operation != nil)
+            .disabled(session.operation != nil || draft.completedOperation != nil)
+            status
+            actions
         }
-        .scrollDismissesKeyboard(.interactively)
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbar }
+        .padding(14)
         .background {
             MobileEmailContactPicker(isPresented: contactTarget != nil, onFinish: acceptContact)
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
         }
-        .interactiveDismissDisabled(session.isDirty || session.operation != nil || contactTarget != nil)
-        .confirmationDialog("Close this message?", isPresented: $askToClose, titleVisibility: .visible) {
+        .alert("Close this message?", isPresented: $askToClose) {
             if session.canSave { Button("Save Draft") { submit(.save) } }
             Button(session.draftID == nil ? "Discard Message" : "Discard Changes", role: .destructive) {
-                dismiss()
+                focus = nil
+                onClose()
             }
             Button("Keep Editing", role: .cancel) {}
-        }
-        .alert("Gmail Couldn’t Complete the Request", isPresented: $showsProblem) {
-            Button("Keep Editing", role: .cancel) {}
-        } message: {
-            Text(session.problem ?? "")
-        }
-        .onChange(of: session.problem) { _, problem in
-            if problem != nil { showsProblem = true }
         }
         .task(id: session.sender?.id) {
             guard let id = session.sender?.id else { return }
@@ -294,9 +329,9 @@ private struct MobileComposer: View {
             row("To") {
                 HStack(spacing: 4) {
                     addressField("To", field: .to, text: $session.fields.to)
-                    if !showCopies {
+                    if !draft.showsCopies {
                         Button("Cc/Bcc") {
-                            showCopies = true
+                            draft.showsCopies = true
                             focus = .cc
                         }
                         .buttonStyle(.plain)
@@ -307,7 +342,7 @@ private struct MobileComposer: View {
                 }
             }
             suggestions(field: .to, text: $session.fields.to)
-            if showCopies {
+            if draft.showsCopies {
                 Divider()
                 row("Cc") {
                     HStack(spacing: 4) {
@@ -350,7 +385,7 @@ private struct MobileComposer: View {
     private var messageEditor: some View {
         TextField("Write your message…", text: $session.fields.message, axis: .vertical)
             .font(.body)
-            .lineLimit(9...)
+            .lineLimit(draft.request.anchorMessageID == nil ? 6...12 : 3...7)
             .focused($focus, equals: .message)
             .accessibilityLabel("Message body")
             .accessibilityIdentifier("compose-body")
@@ -387,27 +422,52 @@ private struct MobileComposer: View {
         .font(.subheadline)
     }
 
-    @ToolbarContentBuilder
-    private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) {
-            Button("Close", systemImage: "xmark") {
-                if session.isDirty { askToClose = true } else { dismiss() }
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(draft.request.title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("compose-title")
+            Spacer()
+            Button {
+                if session.isDirty {
+                    askToClose = true
+                } else {
+                    focus = nil
+                    onClose()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-            .labelStyle(.iconOnly)
-            .disabled(session.operation != nil)
+            .buttonStyle(.plain)
+            .disabled(session.operation != nil || draft.completedOperation != nil)
+            .accessibilityLabel("Close")
             .accessibilityIdentifier("compose-close")
         }
-        ToolbarItem(placement: .confirmationAction) {
-            if session.operation != nil {
-                ProgressView().accessibilityLabel(session.operation?.label ?? "Working")
+    }
+
+    private var actions: some View {
+        HStack {
+            Button("Save Draft") { submit(.save) }
+                .buttonStyle(.bordered)
+                .disabled(!session.canSave || draft.completedOperation != nil)
+                .accessibilityIdentifier("compose-save-draft")
+            Spacer(minLength: 8)
+            if let operation = session.operation {
+                ProgressView(operation.label)
+                    .font(.footnote)
             } else {
-                Button("Send", systemImage: "arrow.up.circle.fill") { submit(.send) }
-                    .labelStyle(.iconOnly)
-                    .font(.title2.weight(.semibold))
-                    .disabled(!session.canSend)
+                Button("Send", systemImage: "arrow.up") { submit(.send) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!session.canSend || draft.completedOperation != nil)
                     .accessibilityIdentifier("compose-send")
             }
         }
+        .controlSize(.large)
+        .frame(minHeight: 44)
     }
 
     @ViewBuilder
@@ -416,7 +476,7 @@ private struct MobileComposer: View {
             statusLabel(problem, icon: "exclamationmark.circle", color: .red)
         } else if session.request.isSample {
             statusLabel("Connect Gmail to send or save drafts.", icon: "info.circle")
-        } else if forwardsAttachments {
+        } else if draft.request.forwardsAttachments {
             statusLabel("Forwarding the message text only.", icon: "paperclip")
         }
     }
@@ -452,7 +512,7 @@ private struct MobileComposer: View {
             .submitLabel(.next)
             .onSubmit {
                 switch field {
-                case .to where showCopies: focus = .cc
+                case .to where draft.showsCopies: focus = .cc
                 case .cc: focus = .bcc
                 default: focus = session.request.reply == nil ? .subject : .message
                 }
