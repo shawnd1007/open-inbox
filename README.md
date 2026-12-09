@@ -10,7 +10,9 @@ Download and unzip the app archive, then drag **Open Inbox.app** to **Applicatio
 
 **Sample Mailbox uses fictional mail and requires no Google account or credentials.** Select **Sample Mailbox** in the sidebar. Open **Compose** to try typing a draft and see fictional recipient suggestions. Connect Gmail to save or send real drafts.
 
-![Open Inbox showing fictional conversations in the sample mailbox](docs/screenshots/unified-inbox.png)
+![Sample Mailbox in dark mode with colored category icons, Gmail labels, and sender initials](docs/screenshots/unified-inbox.png)
+
+[See the light-mode screenshot](docs/screenshots/inbox-light.png)
 
 ## Build from source
 
@@ -38,7 +40,7 @@ Use a Google Cloud project and Desktop OAuth client you control. One client can 
 - **Account preferences.** Use **Settings → Accounts** to choose the colors shown in the sidebar, unified inbox, reader, and compose window. Set your usual sender under **Settings → Composing → Default From**. You can override it for a new message, and replies use the conversation’s account.
 - **Refresh and alerts.** While the app runs, it checks Gmail about every 45 seconds and refreshes the mailbox when new inbox mail arrives. Native alerts are optional and show a count. In **Settings → Notifications**, allow macOS notifications, turn on new inbox mail alerts, choose accounts, and use **Send Test Notification**. [Gmail’s desktop sync guidance](https://developers.google.com/workspace/gmail/api/guides/sync)
 
-![Open Inbox’s standalone compose window with sample recipients](docs/screenshots/compose.png)
+![Sample compose window with a colored From marker and a recipient suggestion](docs/screenshots/compose.png)
 
 ## Privacy and current limits
 
