@@ -8,11 +8,13 @@ struct OpenInboxApp: App {
     )
     @StateObject private var notifications = GmailNotifications()
     @StateObject private var composeWindows = ComposeWindowManager()
+    @StateObject private var accountColors = AccountColors()
 
     var body: some Scene {
         Window("Open Inbox", id: "mailbox") {
             MailboxWindow(
-                authentication: authentication, notifications: notifications, composeWindows: composeWindows
+                authentication: authentication, notifications: notifications, accountColors: accountColors,
+                composeWindows: composeWindows
             )
                 .frame(minWidth: 860, minHeight: 570)
                 .onAppear { notifications.start(using: authentication) }
@@ -22,6 +24,8 @@ struct OpenInboxApp: App {
 
         Settings {
             TabView {
+                AccountColorSettingsView(authentication: authentication, accountColors: accountColors)
+                    .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
                 NotificationSettingsView(authentication: authentication, notifications: notifications)
                     .tabItem { Label("Notifications", systemImage: "bell") }
                 ComposingSettingsView(authentication: authentication)

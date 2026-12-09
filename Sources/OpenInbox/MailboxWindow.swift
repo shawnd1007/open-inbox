@@ -38,6 +38,7 @@ private enum ConversationActionError: LocalizedError {
 struct MailboxWindow: View {
     @ObservedObject var authentication: GoogleOAuth
     @ObservedObject var notifications: GmailNotifications
+    @ObservedObject var accountColors: AccountColors
     let composeWindows: ComposeWindowManager
     @AppStorage(ComposeDefaults.key) private var defaultSender = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -199,7 +200,8 @@ struct MailboxWindow: View {
                         }
                         ForEach(authentication.accounts) { account in
                             navigationRow(
-                                account.email, icon: "at", selected: scope == .gmail(account.id)
+                                account.email, icon: "at", selected: scope == .gmail(account.id),
+                                color: accountColor(for: account)
                             ) {
                                 selectScope(.gmail(account.id))
                             }
@@ -218,7 +220,8 @@ struct MailboxWindow: View {
                         sectionCaption("Mailboxes")
                         ForEach(sections) { entry in
                             navigationRow(
-                                entry.title, icon: entry.icon, selected: labelID == nil && section == entry
+                                entry.title, icon: entry.icon, selected: labelID == nil && section == entry,
+                                color: entry.sidebarColor
                             ) {
                                 section = entry
                                 selectedLabel = nil
@@ -287,8 +290,11 @@ struct MailboxWindow: View {
         }
     }
 
-    private func labelGroupHeader(_ title: String, add: @escaping () -> Void) -> some View {
-        HStack {
+    private func labelGroupHeader(_ title: String, color: Color? = nil, add: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            if let color {
+                Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
+            }
             sectionCaption(title)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -307,7 +313,9 @@ struct MailboxWindow: View {
         let visible = all.filter(isVisibleInSidebar)
         let hidden = all.filter { !isVisibleInSidebar($0) }
         return VStack(alignment: .leading, spacing: 3) {
-            labelGroupHeader(title) { newLabel(account: account) }
+            labelGroupHeader(title, color: scope == .unified ? accountColor(for: account) : nil) {
+                newLabel(account: account)
+            }
             ForEach(visible) { label in
                 liveLabelRow(label, for: account, among: all)
             }
@@ -325,12 +333,12 @@ struct MailboxWindow: View {
 
     private func liveLabelRow(_ label: GmailLabel, for account: GoogleAccount, among labels: [GmailLabel]) -> some View {
         let ancestors = labels.filter { label.name.hasPrefix($0.name + "/") }
-        let display = DisplayLabel(label)
+        let display = DisplayLabel(label, fallbackColor: accountColor(for: account))
         let title = ancestors.isEmpty ? display.title : String(display.title.split(separator: "/").last ?? "")
         let active = selectedLabel == LabelSelection(accountID: account.id, id: label.id)
         return navigationRow(
             title, icon: "tag.fill", selected: active, color: display.color,
-            unread: label.threadsUnread ?? label.messagesUnread
+            unread: label.threadsUnread ?? label.messagesUnread, iconOutline: "tag"
         ) {
             selectLabel(label.id, account: account)
         }
@@ -355,7 +363,7 @@ struct MailboxWindow: View {
                         .lineLimit(1)
                     Text(scopeName)
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle((currentLabelAccount ?? selectedAccount).map { accountColor(for: $0) } ?? .secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 10)
@@ -499,7 +507,10 @@ struct MailboxWindow: View {
             demoReader(thread).id(id)
         } else if scope != .demo, case let .gmail(id) = selection,
                   let row = visibleGmailRows.first(where: { $0.id == id }) {
-            GmailReader(row: row, labels: labels(for: row), mailbox: gmail, authentication: authentication) { thread in
+            GmailReader(
+                row: row, accountColor: accountColor(for: row.account), labels: labels(for: row),
+                mailbox: gmail, authentication: authentication
+            ) { thread in
                 if selection == .gmail(row.id) {
                     openedConversation = OpenConversation(id: row.id, thread: thread)
                 }
@@ -637,10 +648,13 @@ struct MailboxWindow: View {
 
     private var sidebarLabels: [DisplayLabel] {
         switch scope {
-        case .demo: demo.labels.map(DisplayLabel.init)
+        case .demo: return demo.labels.map(DisplayLabel.init)
         case .unified, .gmail:
-            if let owner = currentLabelAccount ?? selectedAccount { userLabels(for: owner).map(DisplayLabel.init) }
-            else { [] }
+            if let owner = currentLabelAccount ?? selectedAccount {
+                let color = accountColor(for: owner)
+                return userLabels(for: owner).map { DisplayLabel($0, fallbackColor: color) }
+            }
+            return []
         }
     }
 
@@ -657,9 +671,14 @@ struct MailboxWindow: View {
     }
 
     private func labels(for row: GmailConversation) -> [DisplayLabel] {
-        userLabels(for: row.account)
+        let color = accountColor(for: row.account)
+        return userLabels(for: row.account)
             .filter { $0.messageListVisibility != "hide" && row.labelIDs.contains($0.id) }
-            .map(DisplayLabel.init)
+            .map { DisplayLabel($0, fallbackColor: color) }
+    }
+
+    private func accountColor(for account: GoogleAccount) -> Color {
+        accountColors.swatch(for: account.id, among: authentication.accounts).color
     }
 
     private func userLabels(for account: GoogleAccount) -> [GmailLabel] {
@@ -812,7 +831,8 @@ struct MailboxWindow: View {
                     else { metadata = try await gmail.open(row, with: authentication) }
                     guard selection == .gmail(row.id), !pendingConversations.contains(row.id) else { return }
                     let source = selectedLabel?.accountID == row.account.id ? labelID : nil
-                    var options = userLabels(for: row.account).map(DisplayLabel.init)
+                    let color = accountColor(for: row.account)
+                    var options = userLabels(for: row.account).map { DisplayLabel($0, fallbackColor: color) }
                     if isMove {
                         options.removeAll { $0.id == source }
                         options.insert(inboxDestination, at: 0)
@@ -1037,7 +1057,8 @@ struct MailboxWindow: View {
 
     private func openComposer(_ request: ComposeRequest) {
         composeWindows.open(
-            request: request, authentication: authentication, recipientDirectory: gmail.recipientDirectory
+            request: request, authentication: authentication, accountColors: accountColors,
+            recipientDirectory: gmail.recipientDirectory
         ) { revision += 1 }
     }
 
@@ -1046,7 +1067,8 @@ struct MailboxWindow: View {
             sampleRecipients.loadSample(demo)
             composeWindows.open(
                 request: ComposeRequest(account: nil, isSample: true),
-                authentication: authentication, recipientDirectory: sampleRecipients, onSave: {}
+                authentication: authentication, accountColors: accountColors,
+                recipientDirectory: sampleRecipients, onSave: {}
             )
             return
         }
@@ -1073,14 +1095,20 @@ struct MailboxWindow: View {
 
     private func navigationRow(
         _ title: String, icon: String, selected: Bool, color: Color? = nil,
-        unread: Int? = nil,
+        unread: Int? = nil, iconOutline: String? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: icon)
                     .foregroundStyle(color ?? (selected ? accent : .secondary))
+                    .overlay {
+                        if let iconOutline {
+                            Image(systemName: iconOutline).foregroundStyle(.primary.opacity(0.72))
+                        }
+                    }
                     .frame(width: 17)
+                    .accessibilityHidden(true)
                 Text(title)
                     .fontWeight(selected ? .semibold : .regular)
                     .lineLimit(1)
@@ -1096,7 +1124,12 @@ struct MailboxWindow: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .contentShape(Rectangle())
-            .background(selected ? InboxTheme.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(iconOutline == nil ? (color ?? accent).opacity(0.15) : InboxTheme.selection)
+                }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1104,17 +1137,23 @@ struct MailboxWindow: View {
 
     private func categoryButton(_ item: MailCategory?) -> some View {
         let isSelected = item == category
+        let color = item?.color ?? accent
         return Button {
             revealedSwipe = nil
             category = item
             selection = nil
         } label: {
-            Label(item?.title ?? "All", systemImage: item?.icon ?? "line.3.horizontal")
+            Label {
+                Text(item?.title ?? "All")
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+            } icon: {
+                Image(systemName: item?.icon ?? "line.3.horizontal")
+                    .foregroundStyle(color)
+            }
                 .font(.callout.weight(isSelected ? .semibold : .regular))
                 .padding(.horizontal, 9)
                 .frame(minHeight: 26)
-                .foregroundStyle(isSelected ? accent : .secondary)
-                .background(isSelected ? accent.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .background(isSelected ? color.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1180,6 +1219,7 @@ struct MailboxWindow: View {
                 ConversationRow(
                     sender: row.sender, subject: row.subject, date: row.date, snippet: row.snippet,
                     account: scope == .unified ? row.account.email : nil,
+                    accountColor: scope == .unified ? accountColor(for: row.account) : nil,
                     isUnread: row.isUnread, isStarred: row.isStarred,
                     hasAttachment: row.metadata?.messages.contains(where: \.hasAttachment) ?? false, count: row.count,
                     labels: labels(for: row), selected: chosen
@@ -1214,7 +1254,7 @@ struct MailboxWindow: View {
 
     private func demoReader(_ thread: MailThread) -> some View {
         ConversationReader(
-            subject: thread.subject, account: "Sample Mailbox",
+            subject: thread.subject, account: "Sample Mailbox", accountColor: accent,
             labels: sidebarLabels.filter { thread.labelIDs.contains($0.id) },
             messages: thread.messages.map {
                 ReaderMessage($0, hasAttachment: thread.hasAttachment && $0.id == thread.messages.last?.id)
@@ -1233,6 +1273,16 @@ struct MailboxWindow: View {
 }
 
 private extension MailCategory {
+    var color: Color {
+        switch self {
+        case .primary: AccountSwatch.blue.color
+        case .social: AccountSwatch.teal.color
+        case .promotions: AccountSwatch.green.color
+        case .updates: AccountSwatch.amber.color
+        case .forums: AccountSwatch.purple.color
+        }
+    }
+
     var gmailLabelID: String {
         switch self {
         case .primary: "CATEGORY_PERSONAL"
@@ -1240,6 +1290,18 @@ private extension MailCategory {
         case .promotions: "CATEGORY_PROMOTIONS"
         case .updates: "CATEGORY_UPDATES"
         case .forums: "CATEGORY_FORUMS"
+        }
+    }
+}
+
+private extension MailSection {
+    var sidebarColor: Color? {
+        switch self {
+        case .inbox: InboxTheme.accent
+        case .starred: InboxTheme.starred
+        case .sent: AccountSwatch.green.color
+        case .spam, .trash: InboxTheme.trash
+        case .drafts, .archive, .allMail: nil
         }
     }
 }

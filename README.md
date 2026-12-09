@@ -30,12 +30,12 @@ Open the built app directly for everyday use. After an ad hoc rebuild, macOS may
 
 Use a Google Cloud project and Desktop OAuth client you control. One client can connect multiple accounts you list as test users. Open Inbox talks directly to Google and keeps Gmail credentials in macOS Keychain. [Set up Gmail](docs/Gmail-setup.md)
 
-## What’s in v0.1.0
+## Features
 
-- **Inbox and search.** Browse individual accounts, a unified inbox with account-specific label groups, and Gmail folders and categories. Search from the toolbar with Gmail operators such as `from:` and `has:attachment`.
+- **Inbox and search.** Browse individual accounts, a unified inbox with account-specific label groups, and color-coded Gmail categories. Search from the toolbar with Gmail operators such as `from:` and `has:attachment`.
 - **Gmail labels and actions.** Create, nest, rename, color, show, hide, and delete labels. Apply several labels to a conversation or use **Move** to file it. Swipe left on a conversation to reveal Archive, or right to reveal its read/unread action. The toolbar also lets you star, trash, or restore a conversation. The list updates in place after a mailbox action.
 - **Reading and composing.** Open formatted HTML and plain-text messages with clickable links, expand quoted text on demand, and download attachments. Write, reply, reply all, and forward in a standalone compose window, and save simple plain-text drafts. Recipient suggestions come from the selected account’s mail history and stay in memory.
-- **Account preferences.** In **Settings → Composing → Default From**, pick an account or **Automatic**. You can override the sender for a new message. Replies use the conversation’s account.
+- **Account preferences.** Use **Settings → Accounts** to choose the colors shown in the sidebar, unified inbox, reader, and compose window. Set your usual sender under **Settings → Composing → Default From**. You can override it for a new message, and replies use the conversation’s account.
 - **Refresh and alerts.** While the app runs, it checks Gmail about every 45 seconds and refreshes the mailbox when new inbox mail arrives. Native alerts are optional and show a count. In **Settings → Notifications**, allow macOS notifications, turn on new inbox mail alerts, choose accounts, and use **Send Test Notification**. [Gmail’s desktop sync guidance](https://developers.google.com/workspace/gmail/api/guides/sync)
 
 ![Open Inbox’s standalone compose window with sample recipients](docs/screenshots/compose.png)
@@ -48,4 +48,4 @@ Writing and editing drafts currently use plain text. Use Gmail to edit a draft w
 
 Live checks covered reading from two Gmail accounts, account labels, an HTML newsletter, and clickable links. macOS accepted a local test alert. Live incoming-mail alerts, sending, mailbox writes, and attachment downloads still need end-to-end verification.
 
-[MIT License](LICENSE)
+[Changelog](CHANGELOG.md) · [MIT License](LICENSE)

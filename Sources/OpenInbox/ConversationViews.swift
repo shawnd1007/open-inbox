@@ -16,21 +16,50 @@ struct DisplayLabel: Identifiable {
     init(_ label: MailLabel) {
         id = label.id
         title = label.name
-        textColor = nil
+        textColor = InboxTheme.color("OpenInboxSampleLabelText", light: 0xFFFFFF, dark: 0x111827)
         switch label.color {
-        case "purple": color = .purple
-        case "orange": color = .orange
-        case "cyan": color = Color(nsColor: .systemCyan)
-        case "blue": color = .blue
+        case "purple": color = AccountSwatch.purple.color
+        case "orange": color = AccountSwatch.orange.color
+        case "cyan": color = AccountSwatch.teal.color
+        case "blue": color = AccountSwatch.blue.color
         default: color = InboxTheme.accent
         }
     }
 
     init(_ label: GmailLabel) {
+        self.init(label, fallbackColor: nil)
+    }
+
+    init(_ label: GmailLabel, fallbackColor: Color?) {
         id = label.id
         title = label.name
-        color = Color(gmailHex: label.color?.backgroundColor) ?? InboxTheme.accent
-        textColor = Color(gmailHex: label.color?.textColor)
+        if let background = Color(gmailHex: label.color?.backgroundColor) {
+            color = background
+            textColor = Self.readableText(Color(gmailHex: label.color?.textColor), on: background)
+        } else {
+            color = fallbackColor ?? InboxTheme.accent
+            textColor = nil
+        }
+    }
+
+    private static func readableText(_ requested: Color?, on background: Color) -> Color {
+        guard let backgroundLight = relativeLuminance(background) else { return requested ?? .primary }
+        if let requested, let textLight = relativeLuminance(requested),
+           (max(backgroundLight, textLight) + 0.05) / (min(backgroundLight, textLight) + 0.05) >= 4.5 {
+            return requested
+        }
+        let blackContrast = (backgroundLight + 0.05) / 0.05
+        let whiteContrast = 1.05 / (backgroundLight + 0.05)
+        return blackContrast >= whiteContrast ? .black : .white
+    }
+
+    private static func relativeLuminance(_ color: Color) -> Double? {
+        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        func linear(_ component: CGFloat) -> Double {
+            let value = Double(component)
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
     }
 }
 
@@ -40,6 +69,7 @@ struct ConversationRow: View {
     let date: Date?
     let snippet: String
     let account: String?
+    var accountColor: Color? = nil
     let isUnread: Bool
     let isStarred: Bool
     let hasAttachment: Bool
@@ -76,7 +106,7 @@ struct ConversationRow: View {
                     if isStarred {
                         Image(systemName: "star.fill")
                             .imageScale(.small)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(InboxTheme.starred)
                             .accessibilityLabel("Starred")
                     }
                     if let date {
@@ -98,11 +128,10 @@ struct ConversationRow: View {
                 if account != nil || !labels.isEmpty {
                     HStack(spacing: 5) {
                         if let account {
-                            Text(account)
+                            AccountBadge(account: account, color: accountColor)
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                .frame(maxWidth: 128, alignment: .leading)
+                                .layoutPriority(1)
                         }
                         Spacer(minLength: 0)
                         ForEach(Array(labels.prefix(2))) { item in
@@ -202,6 +231,7 @@ struct ReaderMessage: Identifiable {
 struct ConversationReader: View {
     let subject: String
     let account: String
+    var accountColor: Color? = nil
     let labels: [DisplayLabel]
     let messages: [ReaderMessage]
     var saveAttachment: ((GmailAttachment) -> Void)?
@@ -269,9 +299,7 @@ struct ConversationReader: View {
                     Text("\(messages.count) messages").fixedSize()
                     Circle().fill(.secondary).frame(width: 3, height: 3).accessibilityHidden(true)
                 }
-                Text(account)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                AccountBadge(account: account, color: accountColor)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -346,6 +374,7 @@ struct ConversationReader: View {
 
 struct GmailReader: View {
     let row: GmailConversation
+    var accountColor: Color? = nil
     let labels: [DisplayLabel]
     let mailbox: GmailMailbox
     let authentication: GoogleOAuth
@@ -367,6 +396,7 @@ struct GmailReader: View {
                 ConversationReader(
                     subject: thread.messages.compactMap(\.subject).first { !$0.isEmpty } ?? row.subject,
                     account: row.account.email,
+                    accountColor: accountColor,
                     labels: labels,
                     messages: thread.messages.map(ReaderMessage.init),
                     saveAttachment: saveAttachment,
@@ -531,8 +561,8 @@ private struct MessageCard: View {
             .font(.caption2.weight(.bold))
             .foregroundStyle(.primary)
             .frame(width: 30, height: 30)
-            .background(senderTint.opacity(0.23), in: Circle())
-            .overlay { Circle().strokeBorder(senderTint.opacity(0.50), lineWidth: 1) }
+            .background(senderTint.opacity(0.28), in: Circle())
+            .overlay { Circle().strokeBorder(senderTint.opacity(0.60), lineWidth: 1) }
             .accessibilityHidden(true)
     }
 
@@ -592,11 +622,11 @@ private struct MessageCard: View {
 
     private var senderTint: Color {
         if message.isOutgoing { return InboxTheme.accent }
-        let palette: [NSColor] = [.systemIndigo, .systemPurple, .systemOrange, .systemCyan]
+        let palette: [AccountSwatch] = [.purple, .teal, .orange, .green, .rose, .amber, .blue]
         let value = (message.address ?? message.sender).lowercased().utf8.reduce(UInt32(0)) { hash, byte in
             hash &* 31 &+ UInt32(byte)
         }
-        return Color(nsColor: palette[Int(value % UInt32(palette.count))])
+        return palette[Int(value % UInt32(palette.count))].color
     }
 
     private var initials: String {
@@ -605,6 +635,27 @@ private struct MessageCard: View {
         let letters = name.split(whereSeparator: { $0.isWhitespace || $0 == "@" || $0 == "." })
             .prefix(2).compactMap { $0.first(where: \.isLetter) }.map(String.init).joined().uppercased()
         return letters.isEmpty ? "?" : letters
+    }
+}
+
+private struct AccountBadge: View {
+    let account: String
+    let color: Color?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let color {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(color)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+            }
+            Text(account)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .help(account)
     }
 }
 
@@ -619,7 +670,7 @@ struct LabelPill: View {
             Text(item.title)
                 .lineLimit(1)
         }
-        .font(.caption2)
+        .font(.caption2.weight(.medium))
         .foregroundStyle(item.textColor ?? .primary)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)

@@ -117,7 +117,7 @@ struct ConversationToolbar: View {
             Button(action: action) {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(selected && isEnabled ? InboxTheme.accent : Color.secondary)
+                    .foregroundStyle(selected && isEnabled ? InboxTheme.starred : Color.secondary)
                     .opacity(isEnabled ? 1 : 0.36)
                     .frame(width: 28, height: 28)
                     .background {
