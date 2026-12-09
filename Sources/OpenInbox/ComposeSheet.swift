@@ -162,6 +162,7 @@ final class ComposeSession: ObservableObject {
 struct ComposeSheet: View {
     @ObservedObject private var session: ComposeSession
     @ObservedObject private var authentication: GoogleOAuth
+    @ObservedObject private var accountColors: AccountColors
     @ObservedObject private var recipientDirectory: RecipientDirectory
     @State private var showCopies: Bool
     @State private var completion: Completion?
@@ -193,9 +194,10 @@ struct ComposeSheet: View {
         var query: String { source[token].trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
-    init(session: ComposeSession) {
+    init(session: ComposeSession, accountColors: AccountColors) {
         self.session = session
         authentication = session.authentication
+        self.accountColors = accountColors
         recipientDirectory = session.recipientDirectory
         _showCopies = State(initialValue: session.hasCopyAddresses)
     }
@@ -231,26 +233,7 @@ struct ComposeSheet: View {
     private var addressing: some View {
         VStack(spacing: 0) {
             row("From") {
-                if session.request.isSample {
-                    Text(Mailbox.sampleAddress)
-                        .accessibilityLabel("From")
-                        .accessibilityValue(Mailbox.sampleAddress)
-                } else if session.senderLocked {
-                    Text(session.sender?.email ?? session.request.account?.email ?? "Account unavailable")
-                        .textSelection(.enabled)
-                        .accessibilityLabel("From")
-                        .accessibilityValue(session.sender?.email ?? session.request.account?.email ?? "Account unavailable")
-                } else {
-                    Picker("From", selection: $session.fields.senderID) {
-                        Text("Choose Gmail account").tag(nil as String?)
-                        ForEach(authentication.accounts) { account in
-                            Text(account.email).tag(Optional(account.id))
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .accessibilityLabel("From")
-                }
+                senderField
             }
             rule
             row("To") {
@@ -294,6 +277,38 @@ struct ComposeSheet: View {
         .padding(.top, 9)
         .padding(.bottom, 6)
         .disabled(session.operation != nil)
+    }
+
+    private var senderField: some View {
+        HStack(spacing: 7) {
+            if let color = senderColor {
+                Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
+            }
+            if session.request.isSample || session.senderLocked {
+                let sender = session.request.isSample ? Mailbox.sampleAddress :
+                    session.sender?.email ?? session.request.account?.email ?? "Account unavailable"
+                Text(sender)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("From")
+                    .accessibilityValue(sender)
+            } else {
+                Picker("From", selection: $session.fields.senderID) {
+                    Text("Choose Gmail account").tag(nil as String?)
+                    ForEach(authentication.accounts) { account in
+                        Text(account.email).tag(Optional(account.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .accessibilityLabel("From")
+            }
+        }
+    }
+
+    private var senderColor: Color? {
+        if session.request.isSample { return accent }
+        guard let sender = session.sender else { return nil }
+        return accountColors.swatch(for: sender.id, among: authentication.accounts).color
     }
 
     private var editor: some View {

@@ -7,12 +7,12 @@ struct GmailRequest: Hashable {
     let query: String
 }
 
-struct GmailConversationID: Hashable {
+struct GmailConversationID: Hashable, Sendable {
     let account: String
     let thread: String
 }
 
-struct GmailConversation: Identifiable {
+struct GmailConversation: Identifiable, Sendable {
     let account: GoogleAccount
     let reference: GmailThreadReference
     let metadata: GmailThread?
@@ -61,6 +61,23 @@ private extension GmailLabel {
 
 @MainActor
 final class GmailMailbox: ObservableObject {
+    enum BulkAction: Sendable {
+        case archive, moveToInbox, trash, restore, markRead, markUnread
+        case star(Bool)
+        case labels(add: [String], remove: [String])
+    }
+
+    struct BulkFailure: Identifiable, Sendable {
+        let id: GmailConversationID
+        let subject: String
+        let message: String
+    }
+
+    struct BulkResult: Sendable {
+        let succeeded: [GmailConversationID]
+        let failed: [BulkFailure]
+    }
+
     let recipientDirectory = RecipientDirectory()
 
     @Published private(set) var conversations: [GmailConversation] = []
@@ -80,7 +97,13 @@ final class GmailMailbox: ObservableObject {
 
     private struct PendingWrite {
         let id: UUID
-        let task: Task<Void, Error>
+        let task: Task<Set<String>, Error>
+    }
+
+    private struct BulkOutcome: Sendable {
+        let index: Int
+        let affectedLabels: Set<String>
+        let failure: BulkFailure?
     }
 
     private struct ProtectedConversation {
@@ -170,13 +193,8 @@ final class GmailMailbox: ObservableObject {
     func setTrash(
         _ trashed: Bool, on conversation: GmailConversation, with authentication: GoogleOAuth
     ) async throws {
-        try await mutate(
-            conversation, add: trashed ? ["TRASH"] : [], remove: trashed ? ["INBOX"] : ["TRASH"],
-            with: authentication
-        ) { client in
-            if trashed { return try await client.trashThread(id: conversation.reference.id) }
-            return try await client.restoreThread(id: conversation.reference.id)
-        }
+        let affected = try await writeTrash(trashed, on: conversation, with: authentication)
+        refreshLabelCounts(affected, for: conversation.account, with: authentication)
     }
 
     func draftID(
@@ -190,8 +208,108 @@ final class GmailMailbox: ObservableObject {
     func changeLabels(
         on row: GmailConversation, add: [String], remove: [String], with authentication: GoogleOAuth
     ) async throws {
-        guard !add.isEmpty || !remove.isEmpty else { return }
-        try await mutate(row, add: Set(add), remove: Set(remove), with: authentication) { client in
+        let affected = try await writeLabels(on: row, add: add, remove: remove, with: authentication)
+        refreshLabelCounts(affected, for: row.account, with: authentication)
+    }
+
+    func performBulk(
+        _ action: BulkAction, on rows: [GmailConversation], with authentication: GoogleOAuth
+    ) async -> BulkResult {
+        var seenIDs: Set<GmailConversationID> = []
+        let selected = rows.filter { seenIDs.insert($0.id).inserted }
+        if case .labels = action, Set(selected.map(\.account.id)).count > 1 {
+            return BulkResult(succeeded: [], failed: selected.map {
+                BulkFailure(id: $0.id, subject: $0.subject, message: "Choose conversations from one Gmail account to change labels.")
+            })
+        }
+
+        let owners = accountGenerations
+        let outcomes = await withTaskGroup(of: BulkOutcome.self) { group in
+            func enqueue(_ index: Int) {
+                let row = selected[index]
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        let affected = try await self.write(
+                            action, on: row, accountGeneration: owners[row.account.id], with: authentication
+                        )
+                        return BulkOutcome(index: index, affectedLabels: affected, failure: nil)
+                    } catch {
+                        let message = error is CancellationError ? "This action was canceled." : error.localizedDescription
+                        return BulkOutcome(
+                            index: index, affectedLabels: [],
+                            failure: BulkFailure(id: row.id, subject: row.subject, message: message)
+                        )
+                    }
+                }
+            }
+
+            var remaining = selected.indices.makeIterator()
+            for _ in 0..<min(4, selected.count) {
+                if let index = remaining.next() { enqueue(index) }
+            }
+            var collected: [BulkOutcome] = []
+            while let outcome = await group.next() {
+                collected.append(outcome)
+                if let index = remaining.next() { enqueue(index) }
+            }
+            return collected.sorted { $0.index < $1.index }
+        }
+
+        var succeeded: [GmailConversationID] = []
+        var failed: [BulkFailure] = []
+        var counts: [GoogleAccount: Set<String>] = [:]
+        for outcome in outcomes {
+            if let failure = outcome.failure {
+                failed.append(failure)
+            } else {
+                let row = selected[outcome.index]
+                succeeded.append(row.id)
+                counts[row.account, default: []].formUnion(outcome.affectedLabels)
+            }
+        }
+        for (account, affected) in counts where accountGenerations[account.id] == owners[account.id] {
+            refreshLabelCounts(affected, for: account, with: authentication)
+        }
+        return BulkResult(succeeded: succeeded, failed: failed)
+    }
+
+    private func write(
+        _ action: BulkAction, on row: GmailConversation, accountGeneration: UUID?, with authentication: GoogleOAuth
+    ) async throws -> Set<String> {
+        guard accountGenerations[row.account.id] == accountGeneration else { throw CancellationError() }
+        let add: [String]
+        let remove: [String]
+        switch action {
+        case .trash: return try await writeTrash(true, on: row, with: authentication)
+        case .restore: return try await writeTrash(false, on: row, with: authentication)
+        case .archive: (add, remove) = ([], ["INBOX"])
+        case .moveToInbox: (add, remove) = (["INBOX"], [])
+        case .markRead: (add, remove) = ([], ["UNREAD"])
+        case .markUnread: (add, remove) = (["UNREAD"], [])
+        case .star(let enabled): (add, remove) = enabled ? (["STARRED"], []) : ([], ["STARRED"])
+        case .labels(let added, let removed): (add, remove) = (added, removed)
+        }
+        return try await writeLabels(on: row, add: add, remove: remove, with: authentication)
+    }
+
+    private func writeTrash(
+        _ trashed: Bool, on row: GmailConversation, with authentication: GoogleOAuth
+    ) async throws -> Set<String> {
+        try await mutate(
+            row, add: trashed ? ["TRASH"] : [], remove: trashed ? ["INBOX"] : ["TRASH"],
+            with: authentication
+        ) { client in
+            if trashed { return try await client.trashThread(id: row.reference.id) }
+            return try await client.restoreThread(id: row.reference.id)
+        }
+    }
+
+    private func writeLabels(
+        on row: GmailConversation, add: [String], remove: [String], with authentication: GoogleOAuth
+    ) async throws -> Set<String> {
+        guard !add.isEmpty || !remove.isEmpty else { return [] }
+        return try await mutate(row, add: Set(add), remove: Set(remove), with: authentication) { client in
             try await client.updateLabels(threadID: row.reference.id, add: add, remove: remove)
         }
     }
@@ -199,29 +317,28 @@ final class GmailMailbox: ObservableObject {
     private func mutate(
         _ row: GmailConversation, add: Set<String>, remove: Set<String>, with authentication: GoogleOAuth,
         operation: @escaping (GmailClient) async throws -> GmailThread
-    ) async throws {
+    ) async throws -> Set<String> {
         try Task.checkCancellation()
         let id = UUID()
         let accountGeneration = accountGenerations[row.account.id]
         let previous = pendingWrites[row.id]?.task
-        let task = Task { @MainActor [weak self] in
+        let task = Task<Set<String>, Error> { @MainActor [weak self] in
             if let previous { _ = await previous.result }
             guard let self, self.accountGenerations[row.account.id] == accountGeneration else { throw CancellationError() }
             let startingRow = self.conversations.first { $0.id == row.id } ?? row
             let response = try await Self.authorized(account: row.account, with: authentication, operation: operation)
             guard self.accountGenerations[row.account.id] == accountGeneration,
-                  authentication.accounts.contains(where: { $0.id == row.account.id }) else { return }
-            self.applyMutation(response, to: startingRow, add: add, remove: remove, with: authentication)
+                  authentication.accounts.contains(where: { $0.id == row.account.id }) else { return [] }
+            return self.applyMutation(response, to: startingRow, add: add, remove: remove)
         }
         pendingWrites[row.id] = PendingWrite(id: id, task: task)
         defer { if pendingWrites[row.id]?.id == id { pendingWrites[row.id] = nil } }
-        try await task.value
+        return try await task.value
     }
 
     private func applyMutation(
-        _ response: GmailThread, to startingRow: GmailConversation, add: Set<String>, remove: Set<String>,
-        with authentication: GoogleOAuth
-    ) {
+        _ response: GmailThread, to startingRow: GmailConversation, add: Set<String>, remove: Set<String>
+    ) -> Set<String> {
         let index = conversations.firstIndex { $0.id == startingRow.id }
         let known = index.map { conversations[$0] } ?? startingRow
         let thread = Self.mergeMutation(response, starting: startingRow.metadata, known: known.metadata, add: add, remove: remove)
@@ -242,7 +359,12 @@ final class GmailMailbox: ObservableObject {
         }
         let change = add.union(remove)
         let candidateLabels = change.isDisjoint(with: ["UNREAD", "TRASH"]) ? change : known.labelIDs.union(updated.labelIDs).union(change)
-        refreshLabelCounts(candidateLabels, for: updated.account, with: authentication)
+        let accountID = updated.account.id
+        let affected = candidateLabels.intersection((labels[accountID] ?? []).map(\.id))
+        // Older count reads must not win while a bulk action is collecting its final list of touched labels.
+        for id in affected { countRefreshes[accountID]?[id] = nil }
+        if loading { changedLabelsDuringFetch[accountID, default: []].formUnion(affected) }
+        return affected
     }
 
     private static func mergeMutation(

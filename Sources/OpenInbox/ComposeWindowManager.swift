@@ -6,7 +6,8 @@ final class ComposeWindowManager: ObservableObject {
     private var windows: [UUID: ComposeWindowController] = [:]
 
     func open(
-        request: ComposeRequest, authentication: GoogleOAuth, recipientDirectory: RecipientDirectory,
+        request: ComposeRequest, authentication: GoogleOAuth, accountColors: AccountColors,
+        recipientDirectory: RecipientDirectory,
         onSave: @escaping () -> Void
     ) {
         if let existing = windows[request.id] {
@@ -25,7 +26,7 @@ final class ComposeWindowManager: ObservableObject {
         let session = ComposeSession(
             authentication: authentication, request: request, recipientDirectory: recipientDirectory, onSave: onSave
         )
-        let controller = ComposeWindowController(session: session) { [weak self] in
+        let controller = ComposeWindowController(session: session, accountColors: accountColors) { [weak self] in
             self?.windows.removeValue(forKey: id)
         }
         if let previous = NSApp.keyWindow, windows.values.contains(where: { $0.window === previous }) {
@@ -42,7 +43,7 @@ private final class ComposeWindowController: NSWindowController, NSWindowDelegat
     private var onClose: (() -> Void)?
     private var confirmingDiscard = false
 
-    init(session: ComposeSession, onClose: @escaping () -> Void) {
+    init(session: ComposeSession, accountColors: AccountColors, onClose: @escaping () -> Void) {
         self.session = session
         self.onClose = onClose
 
@@ -61,7 +62,7 @@ private final class ComposeWindowController: NSWindowController, NSWindowDelegat
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.delegate = self
-        window.contentViewController = NSHostingController(rootView: ComposeSheet(session: session))
+        window.contentViewController = NSHostingController(rootView: ComposeSheet(session: session, accountColors: accountColors))
         window.contentMinSize = NSSize(width: 550, height: 430)
         window.setContentSize(size)
         window.center()

@@ -73,7 +73,9 @@ struct MailThread: Identifiable, Hashable {
     let hasAttachment: Bool
     var isUnread: Bool
     var isStarred: Bool
+    // Keep the original Inbox membership until the thread is restored from Trash.
     var isInInbox: Bool
+    var isTrashed = false
 
     var sender: String {
         messages.last(where: { !$0.isOutgoing })?.sender ?? messages.last?.sender ?? ""
@@ -92,7 +94,12 @@ struct Mailbox {
 
     func threads(in section: MailSection, category: MailCategory, labelID: String?, query: String) -> [MailThread] {
         let terms = Self.searchTokens(in: query)
+        let showsTrash = (section == .trash && labelID == nil) || terms.contains { term in
+            let token = term.lowercased()
+            return token == "in:trash" || token == "label:trash"
+        }
         return threads.filter { thread in
+            guard thread.isTrashed == showsTrash else { return false }
             if let labelID {
                 guard thread.labelIDs.contains(labelID) else { return false }
             } else if terms.isEmpty {
@@ -108,6 +115,11 @@ struct Mailbox {
         threads[index].isStarred.toggle()
     }
 
+    mutating func setStarred(_ starred: Bool, on id: String) {
+        guard let index = threads.firstIndex(where: { $0.id == id }) else { return }
+        threads[index].isStarred = starred
+    }
+
     mutating func markRead(_ id: String) {
         setUnread(false, on: id)
     }
@@ -118,13 +130,18 @@ struct Mailbox {
     }
 
     mutating func archive(_ id: String) {
-        guard let index = threads.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = threads.firstIndex(where: { $0.id == id }), !threads[index].isTrashed else { return }
         threads[index].isInInbox = false
     }
 
     mutating func moveToInbox(_ id: String) {
-        guard let index = threads.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = threads.firstIndex(where: { $0.id == id }), !threads[index].isTrashed else { return }
         threads[index].isInInbox = true
+    }
+
+    mutating func setTrashed(_ trashed: Bool, on id: String) {
+        guard let index = threads.firstIndex(where: { $0.id == id }) else { return }
+        threads[index].isTrashed = trashed
     }
 
     mutating func setLabels(on id: String, add: [String], remove: [String]) {
@@ -141,10 +158,12 @@ struct Mailbox {
     }
 
     private func belongs(_ thread: MailThread, to section: MailSection) -> Bool {
-        switch section {
+        guard !thread.isTrashed || section == .trash else { return false }
+        return switch section {
         case .inbox: thread.isInInbox
         case .starred: thread.isStarred
-        case .drafts, .spam, .trash: false
+        case .drafts, .spam: false
+        case .trash: thread.isTrashed
         case .sent: thread.messages.contains(where: \.isOutgoing)
         case .archive: !thread.isInInbox && thread.messages.contains(where: { !$0.isOutgoing })
         case .allMail: true
@@ -162,6 +181,8 @@ struct Mailbox {
                 }
             case ("subject", _):
                 return thread.subject.localizedStandardContains(value)
+            case ("in", "trash"):
+                return thread.isTrashed
             case ("label", _):
                 if value.lowercased() == "unread" { return thread.isUnread }
                 if let section = MailSection.allCases.first(where: {

@@ -7,11 +7,13 @@ enum InboxTheme {
     static let readerBackground = color("OpenInboxReader", light: 0xFCFDFF, dark: 0x191C21)
     static let divider = color("OpenInboxDivider", light: 0xDCE2EA, dark: 0x353A43)
     static let selection = accent.opacity(0.15)
+    static let starred = AccountSwatch.amber.color
+    static let trash = color("OpenInboxTrash", light: 0xAA352F, dark: 0xFF9B93)
 
     static let icon = Bundle.main.url(forResource: "OpenInboxIcon", withExtension: "png")
         .flatMap { NSImage(contentsOf: $0) }
 
-    private static func color(_ name: String, light: UInt32, dark: UInt32) -> Color {
+    static func color(_ name: String, light: UInt32, dark: UInt32) -> Color {
         Color(nsColor: NSColor(name: NSColor.Name(name)) { appearance in
             let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
             return NSColor(
