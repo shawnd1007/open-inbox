@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.1 · December 9, 2026
 
 ### Added
 
@@ -12,6 +12,8 @@
 
 - Gmail label chips use their synced colors with readable text. Labels without a Gmail color use their account’s color.
 - Archive, Trash, Restore, stars, read status, and labels update the conversation list in place. When the selected conversation leaves the current view, Open Inbox selects the next available conversation.
+
+[Release and downloads](https://github.com/shawnd1007/open-inbox/releases/tag/v0.1.1)
 
 ## v0.1.0 · December 8, 2026
 

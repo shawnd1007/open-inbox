@@ -7,7 +7,7 @@ if [[ $# -gt 1 ]]; then
 fi
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-version=0.1.0
+version=0.1.1
 output_directory="${1:-$repo_root/.build/release-v$version}"
 mkdir -p "$output_directory"
 output_directory="$(cd -- "$output_directory" && pwd -P)"
@@ -76,7 +76,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>Open Inbox</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict>
 </plist>

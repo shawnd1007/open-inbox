@@ -2,7 +2,7 @@
 
 Open Inbox is an open-source Gmail client for macOS. It brings multiple Gmail accounts into one native window while keeping each account’s labels and folders within reach.
 
-**[Download Open Inbox v0.1.0 for Mac](https://github.com/shawnd1007/open-inbox/releases/tag/v0.1.0)**
+**[Download Open Inbox v0.1.1 for Mac](https://github.com/shawnd1007/open-inbox/releases/tag/v0.1.1)**
 
 Download and unzip the app archive, then drag **Open Inbox.app** to **Applications** and open it. This release is unnotarized. If macOS blocks it and you trust the download, use Apple’s approval for this app alone and keep your system-wide security settings in place. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
@@ -17,7 +17,7 @@ Download and unzip the app archive, then drag **Open Inbox.app** to **Applicatio
 The app targets macOS 13 or later. Building requires full Xcode with Swift 5.10 or later, on a macOS version supported by that Xcode release. [Apple’s Xcode system requirements](https://developer.apple.com/xcode/system-requirements)
 
 ```sh
-git clone --branch v0.1.0 https://github.com/shawnd1007/open-inbox.git
+git clone --branch v0.1.1 https://github.com/shawnd1007/open-inbox.git
 cd open-inbox
 ./scripts/run-demo.sh
 ```
