@@ -1,8 +1,10 @@
 # Open Inbox
 
-Open Inbox is an open-source Gmail client for macOS. It brings multiple Gmail accounts into one native window while keeping each account’s labels and folders within reach.
+Open Inbox is an open-source Gmail client for macOS and Windows. It brings multiple Gmail accounts into one native window while keeping each account’s labels and folders within reach.
 
 **[Download Open Inbox v0.1.0 for Mac](https://github.com/shawnd1007/open-inbox/releases/tag/v0.1.0)**
+
+**[Download Open Inbox v0.1.0 for Windows (x64 preview)](https://github.com/shawnd1007/open-inbox/releases/tag/windows-v0.1.0)** · [Windows setup and build instructions](docs/Windows.md)
 
 Download and unzip the app archive, then drag **Open Inbox.app** to **Applications** and open it. This release is unnotarized. If macOS blocks it and you trust the download, use Apple’s approval for this app alone and keep your system-wide security settings in place. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
@@ -30,7 +32,7 @@ Open the built app directly for everyday use. After an ad hoc rebuild, macOS may
 
 Use a Google Cloud project and Desktop OAuth client you control. One client can connect multiple accounts you list as test users. Open Inbox talks directly to Google and keeps Gmail credentials in macOS Keychain. [Set up Gmail](docs/Gmail-setup.md)
 
-## What’s in v0.1.0
+## What’s in macOS v0.1.0
 
 - **Inbox and search.** Browse individual accounts, a unified inbox with account-specific label groups, and Gmail folders and categories. Search from the toolbar with Gmail operators such as `from:` and `has:attachment`.
 - **Gmail labels and actions.** Create, nest, rename, color, show, hide, and delete labels. Apply several labels to a conversation or use **Move** to file it. Swipe left on a conversation to reveal Archive, or right to reveal its read/unread action. The toolbar also lets you star, trash, or restore a conversation. The list updates in place after a mailbox action.

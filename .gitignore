@@ -25,3 +25,7 @@ tokens.json
 
 # Local design research
 /docs/local/
+
+# Windows build outputs
+/windows/**/bin/
+/windows/**/obj/
