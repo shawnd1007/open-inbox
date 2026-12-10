@@ -16,23 +16,34 @@ struct GmailConversation: Identifiable, Sendable {
     let account: GoogleAccount
     let reference: GmailThreadReference
     let metadata: GmailThread?
+    let preferDrafts: Bool
+
+    init(account: GoogleAccount, reference: GmailThreadReference, metadata: GmailThread?, preferDrafts: Bool = false) {
+        self.account = account
+        self.reference = reference
+        self.metadata = metadata
+        self.preferDrafts = preferDrafts
+    }
 
     var id: GmailConversationID {
         GmailConversationID(account: account.id, thread: reference.id)
     }
 
-    var subject: String {
-        metadata?.messages.reversed().compactMap(\.subject).first ?? "(No subject)"
-    }
+    var latestMessage: GmailMessage? { metadata?.latestMessage(preferDrafts: preferDrafts) }
 
-    var sender: String {
-        guard let messages = metadata?.messages else { return account.email }
-        let latestIncoming = messages.last { !$0.labelIDs.contains("SENT") && !$0.labelIDs.contains("DRAFT") }
-        return displayName(latestIncoming?.from ?? messages.last?.from ?? account.email)
-    }
+    var subject: String { latestMessage?.subject ?? "(No subject)" }
 
-    var date: Date? { metadata?.messages.compactMap(\.date).max() }
-    var snippet: String { reference.snippet ?? metadata?.messages.last?.snippet ?? "" }
+    var sender: String { displayName(latestMessage?.from ?? account.email) }
+
+    var date: Date? { latestMessage?.date }
+
+    var snippet: String {
+        guard let latestMessage else { return reference.snippet ?? "" }
+        if let snippet = latestMessage.snippet, !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return snippet
+        }
+        return latestMessage.plainText?.prefix(240).split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
+    }
     var count: Int? { metadata?.messages.count }
     var isUnread: Bool { hasLabel("UNREAD") }
     var isStarred: Bool { hasLabel("STARRED") }
@@ -342,7 +353,9 @@ final class GmailMailbox: ObservableObject {
         let index = conversations.firstIndex { $0.id == startingRow.id }
         let known = index.map { conversations[$0] } ?? startingRow
         let thread = Self.mergeMutation(response, starting: startingRow.metadata, known: known.metadata, add: add, remove: remove)
-        let updated = GmailConversation(account: known.account, reference: known.reference, metadata: thread)
+        let updated = GmailConversation(
+            account: known.account, reference: known.reference, metadata: thread, preferDrafts: known.preferDrafts
+        )
         if loading {
             let previousIDs = changedRowsDuringFetch[updated.id]?.knownMessageIDs ?? []
             let knownIDs = previousIDs.union(startingRow.metadata?.messages.map(\.id) ?? []).union(thread.messages.map(\.id))
@@ -352,7 +365,10 @@ final class GmailMailbox: ObservableObject {
             let membership = Self.membership(of: thread, in: request)
             if let index {
                 if membership == .excluded { conversations.remove(at: index) }
-                else { conversations[index] = updated }
+                else {
+                    conversations[index] = updated
+                    if updated.date != known.date { conversations = Self.sorted(conversations) }
+                }
             } else if membership == .included {
                 conversations = Self.sorted(conversations + [updated])
             }
@@ -583,14 +599,10 @@ final class GmailMailbox: ObservableObject {
         guard let incoming = fetched.metadata, let edited = protected.row.metadata else { return nil }
         let additions = incoming.messages.filter { !protected.knownMessageIDs.contains($0.id) }
         guard !additions.isEmpty else { return nil }
-        let messages = (edited.messages + additions).enumerated().sorted { left, right in
-            let leftDate = left.element.date ?? .distantPast
-            let rightDate = right.element.date ?? .distantPast
-            return leftDate == rightDate ? left.offset < right.offset : leftDate < rightDate
-        }.map(\.element)
         return GmailConversation(
             account: protected.row.account, reference: fetched.reference,
-            metadata: GmailThread(id: edited.id, messages: messages)
+            metadata: GmailThread(id: edited.id, messages: edited.messages + additions),
+            preferDrafts: fetched.preferDrafts
         )
     }
 
@@ -626,7 +638,9 @@ final class GmailMailbox: ObservableObject {
                     labelIDs: request.labelIDs, query: request.query, pageToken: pageToken
                 )
                 async let labelResult = readLabels(with: client, include: includeLabels)
-                let rows = try await readConversations(page.threads, for: account, with: client)
+                let rows = try await readConversations(
+                    page.threads, for: account, preferDrafts: request.labelIDs.contains("DRAFT"), with: client
+                )
                 let (labels, labelError) = try await labelResult
                 return AccountResult(
                     account: account, labels: labels,
@@ -680,7 +694,7 @@ final class GmailMailbox: ObservableObject {
     }
 
     private nonisolated static func readConversations(
-        _ threads: [GmailThreadReference], for account: GoogleAccount, with client: GmailClient
+        _ threads: [GmailThreadReference], for account: GoogleAccount, preferDrafts: Bool, with client: GmailClient
     ) async throws -> [GmailConversation] {
         var rows: [GmailConversation] = []
         for start in stride(from: 0, to: threads.count, by: 4) {
@@ -691,7 +705,7 @@ final class GmailMailbox: ObservableObject {
                     group.addTask {
                         let metadata: GmailThread?
                         do {
-                            metadata = try await client.thread(id: reference.id, format: .metadata)
+                            metadata = try await client.thread(id: reference.id, format: .preview)
                         } catch GmailClientError.unauthorized {
                             throw GmailClientError.unauthorized
                         } catch is CancellationError {
@@ -699,7 +713,9 @@ final class GmailMailbox: ObservableObject {
                         } catch {
                             metadata = nil
                         }
-                        return GmailConversation(account: account, reference: reference, metadata: metadata)
+                        return GmailConversation(
+                            account: account, reference: reference, metadata: metadata, preferDrafts: preferDrafts
+                        )
                     }
                 }
                 var resolved: [GmailConversation] = []

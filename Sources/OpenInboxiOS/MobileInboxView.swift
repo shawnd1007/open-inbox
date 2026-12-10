@@ -5,10 +5,8 @@ struct MobileInboxView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var authentication = GoogleOAuth()
     @StateObject private var mailbox = GmailMailbox()
-    @AppStorage("OpenInbox.iOS.PreferSampleMailbox") private var preferSample = false
     @AppStorage("OpenInbox.iOS.SelectedAccount") private var selectedAccountID = ""
 
-    @State private var sample = Mailbox.demo
     @State private var section: MailSection = .inbox
     @State private var category: MailCategory?
     @State private var selectedLabelID: String?
@@ -36,8 +34,12 @@ struct MobileInboxView: View {
     var body: some View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
-                inboxHeader
-                messageList
+                if authentication.accounts.isEmpty {
+                    connectGmail
+                } else {
+                    inboxHeader
+                    messageList
+                }
             }
             .background(MobileTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -63,8 +65,8 @@ struct MobileInboxView: View {
             }
         }
         .sheet(item: $labeling) { item in
-            MobileLabelPicker(item: item, labels: labels(for: item)) { add, remove in
-                try await setLabels(on: item, add: add, remove: remove)
+            MobileLabelPicker(item: item, labels: gmailLabels(for: item.row.account)) { add, remove in
+                try await mailbox.changeLabels(on: item.row, add: add, remove: remove, with: authentication)
             }
         }
         .alert("Mail couldn’t be updated", isPresented: Binding(
@@ -82,14 +84,22 @@ struct MobileInboxView: View {
             guard !Task.isCancelled, liveRequest == request else { return }
             await mailbox.reload(request, with: authentication)
         }
-        .onAppear {
-            mailbox.recipientDirectory.loadSample(sample)
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 if authentication.storageError != nil { authentication.reloadStoredAccounts() }
-                if !isSample { reload += 1 }
+                if !authentication.accounts.isEmpty { reload += 1 }
             }
+        }
+    }
+
+    private var connectGmail: some View {
+        ContentUnavailableView {
+            Label("Open Inbox", systemImage: "envelope")
+        } description: {
+            Text("Sign in to Gmail to see your inbox.")
+        } actions: {
+            Button("Connect Gmail") { preferences = .account }
+                .buttonStyle(.borderedProminent)
         }
     }
 
@@ -98,11 +108,9 @@ struct MobileInboxView: View {
     }
 
     private var liveAccounts: [GoogleAccount] {
-        if preferSample { return [] }
-        return selectedAccount.map { [$0] } ?? authentication.accounts
+        selectedAccount.map { [$0] } ?? authentication.accounts
     }
 
-    private var isSample: Bool { liveAccounts.isEmpty }
     private var isUnified: Bool { liveAccounts.count > 1 }
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var currentLabel: MobileLabel? { labels.first { $0.id == selectedLabelID } }
@@ -112,7 +120,6 @@ struct MobileInboxView: View {
     }
 
     private var mailboxCaption: String {
-        if isSample { return "Sample Mailbox" }
         if isUnified { return "\(liveAccounts.count) Gmail accounts" }
         return liveAccounts.first?.email ?? "Gmail"
     }
@@ -146,27 +153,8 @@ struct MobileInboxView: View {
     }
 
     private var labels: [MobileLabel] {
-        if !isSample {
-            return isUnified ? [] : gmailLabels(for: liveAccounts[0])
-        }
-        return sampleLabels
-    }
-
-    private var sampleLabels: [MobileLabel] {
-        return sample.labels.map { label in
-            MobileLabel(
-                id: label.id, name: label.name,
-                color: MobileTheme.labelColor(label.color, name: label.name),
-                unreadCount: sample.threads.filter { $0.labelIDs.contains(label.id) && $0.isUnread && !$0.isTrashed }.count
-            )
-        }
-    }
-
-    private func labels(for item: MobileConversation) -> [MobileLabel] {
-        switch item {
-        case .sample: sampleLabels
-        case .gmail(let row): gmailLabels(for: row.account)
-        }
+        guard !isUnified, let account = liveAccounts.first else { return [] }
+        return gmailLabels(for: account)
     }
 
     private func gmailLabels(for account: GoogleAccount) -> [MobileLabel] {
@@ -184,23 +172,11 @@ struct MobileInboxView: View {
     }
 
     private var rows: [MobileConversation] {
-        if !isSample {
-            return mailbox.isShowing(liveRequest) ? mailbox.conversations.map(MobileConversation.gmail) : []
-        }
-        let categories = category.map { [$0] } ?? MailCategory.allCases
-        var found: [String: MailThread] = [:]
-        for filter in categories {
-            for thread in sample.threads(in: section, category: filter, labelID: selectedLabelID, query: query) {
-                found[thread.id] = thread
-            }
-        }
-        return found.values.sorted {
-            $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date
-        }.map(MobileConversation.sample)
+        mailbox.isShowing(liveRequest) ? mailbox.conversations.map(MobileConversation.init(row:)) : []
     }
 
     private var loading: Bool {
-        !isSample && (!mailbox.isShowing(liveRequest) || mailbox.loading)
+        !mailbox.isShowing(liveRequest) || mailbox.loading
     }
 
     private var inboxHeader: some View {
@@ -212,7 +188,7 @@ struct MobileInboxView: View {
                         .font(.system(.largeTitle, design: .default, weight: .bold))
                         .tracking(-1.2)
                         .accessibilityAddTraits(.isHeader)
-                    Label(mailboxCaption, systemImage: isSample || isUnified ? "tray" : "circle.fill")
+                    Label(mailboxCaption, systemImage: isUnified ? "tray" : "circle.fill")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -249,36 +225,22 @@ struct MobileInboxView: View {
             .buttonStyle(.plain)
             .foregroundStyle(MobileTheme.accent)
             Spacer(minLength: 10)
-            if authentication.accounts.isEmpty {
-                Button {
-                    searchFocused = false
-                    preferences = .account
-                } label: {
-                    Label("Connect Gmail", systemImage: "person.crop.circle.badge.plus")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .frame(minHeight: 44)
+            Button {
+                searchFocused = false
+                preferences = .account
+            } label: {
+                if isUnified {
+                    Image(systemName: "person.2.fill")
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(MobileTheme.accent)
+                        .background(MobileTheme.surface, in: RoundedRectangle(cornerRadius: 15))
+                        .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(MobileTheme.border) }
+                } else {
+                    MobileAvatar(name: liveAccounts.first?.email ?? "Open Inbox", size: 44)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(MobileTheme.accent)
-            } else {
-                Button {
-                    searchFocused = false
-                    preferences = .account
-                } label: {
-                    if isUnified {
-                        Image(systemName: "person.2.fill")
-                            .frame(width: 44, height: 44)
-                            .foregroundStyle(MobileTheme.accent)
-                            .background(MobileTheme.surface, in: RoundedRectangle(cornerRadius: 15))
-                            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(MobileTheme.border) }
-                    } else {
-                        MobileAvatar(name: liveAccounts.first?.email ?? "Open Inbox", size: 44)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Account settings")
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Account settings")
         }
     }
 
@@ -385,7 +347,7 @@ struct MobileInboxView: View {
                 .id(draft.id)
             }
 
-            if !mailbox.errors.isEmpty, !isSample, mailbox.isShowing(liveRequest) {
+            if !mailbox.errors.isEmpty, mailbox.isShowing(liveRequest) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(mailbox.errors.joined(separator: "\n"), systemImage: "exclamationmark.circle")
                         .font(.footnote)
@@ -408,7 +370,7 @@ struct MobileInboxView: View {
                     ProgressView("Loading mail")
                         .frame(maxWidth: .infinity, minHeight: 156)
                         .modifier(MobileListRowStyle())
-                } else if isSample || mailbox.errors.isEmpty {
+                } else if mailbox.errors.isEmpty {
                     ContentUnavailableView {
                         Label(query.isEmpty ? "No mail here" : "No matches",
                               systemImage: query.isEmpty ? "tray" : "magnifyingglass")
@@ -419,7 +381,7 @@ struct MobileInboxView: View {
                 }
             }
 
-            if !isSample, mailbox.isShowing(liveRequest), !mailbox.nextPageTokens.isEmpty {
+            if mailbox.isShowing(liveRequest), !mailbox.nextPageTokens.isEmpty {
                 Button {
                     guard let request = liveRequest else { return }
                     Task { await mailbox.loadMore(request, with: authentication) }
@@ -454,23 +416,21 @@ struct MobileInboxView: View {
 
     private var inboxFooter: some View {
         HStack {
-            if !isSample {
-                Button {
-                    reload += 1
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(MobileTheme.accent)
-                .accessibilityLabel("Refresh mail")
+            Button {
+                reload += 1
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 44, height: 44)
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(MobileTheme.accent)
+            .accessibilityLabel("Refresh mail")
             Spacer()
             Button {
                 searchFocused = false
                 if compose == nil {
-                    compose = MobileInlineDraft(request: .newMessage(account: liveAccounts.first, sample: isSample))
+                    compose = MobileInlineDraft(request: .newMessage(account: liveAccounts.first))
                 }
                 composeJump += 1
             } label: {
@@ -498,11 +458,10 @@ struct MobileInboxView: View {
         Button {
             searchFocused = false
             path.append(item)
-            if case .sample = item, item.isUnread { apply(.toggleRead, to: item) }
         } label: {
             MobileInboxRow(
                 item: item,
-                labels: labels(for: item).filter { $0.visibleInRows && item.labelIDs.contains($0.id) },
+                labels: gmailLabels(for: item.row.account).filter { $0.visibleInRows && item.labelIDs.contains($0.id) },
                 showsAccount: isUnified
             )
         }
@@ -556,14 +515,10 @@ struct MobileInboxView: View {
                         ForEach(authentication.accounts) { account in
                             accountMailbox(
                                 account.email, icon: "envelope",
-                                selected: !isSample && liveAccounts.count == 1 && liveAccounts.first?.id == account.id
+                                selected: !isUnified && liveAccounts.first?.id == account.id
                             ) {
                                 selectAccount(account.id)
                             }
-                        }
-                        accountMailbox("Sample Mailbox", icon: "tray", selected: isSample) {
-                            preferSample = true
-                            select(.inbox)
                         }
                     }
                 }
@@ -648,13 +603,8 @@ struct MobileInboxView: View {
     private var accountSettings: some View {
         MobileAccountView(
             authentication: authentication,
-            showingSample: isSample,
             useGmail: {
                 selectAccount(nil)
-            },
-            useSample: {
-                preferSample = true
-                select(.inbox)
             },
             didDisconnect: { id in
                 mailbox.forgetAccount(id)
@@ -665,7 +615,6 @@ struct MobileInboxView: View {
     }
 
     private func selectAccount(_ accountID: String?) {
-        preferSample = false
         selectedAccountID = accountID ?? ""
         select(.inbox)
     }
@@ -680,58 +629,27 @@ struct MobileInboxView: View {
     }
 
     private func updated(_ item: MobileConversation) -> MobileConversation {
-        switch item {
-        case .sample(let thread):
-            sample.threads.first { $0.id == thread.id }.map(MobileConversation.sample) ?? item
-        case .gmail(let conversation):
-            mailbox.conversations.first { $0.id == conversation.id }.map(MobileConversation.gmail) ?? item
-        }
+        mailbox.conversations.first { $0.id == item.row.id }.map(MobileConversation.init(row:)) ?? item
     }
 
     private func apply(_ action: MobileMailAction, to original: MobileConversation) {
         let item = updated(original)
-        if action == .labels {
+        let row = item.row
+        let write: GmailMailbox.BulkAction
+        switch action {
+        case .archive: write = .archive
+        case .trash: write = .trash
+        case .restore: write = .restore
+        case .toggleRead: write = row.isUnread ? .markRead : .markUnread
+        case .toggleStar: write = .star(!row.isStarred)
+        case .moveToInbox: write = .moveToInbox
+        case .labels:
             labeling = item
             return
         }
-
-        switch item {
-        case .sample(let thread):
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                switch action {
-                case .archive: sample.archive(thread.id)
-                case .trash: sample.setTrashed(true, on: thread.id)
-                case .restore: sample.setTrashed(false, on: thread.id)
-                case .toggleRead: sample.setUnread(!thread.isUnread, on: thread.id)
-                case .toggleStar: sample.toggleStar(thread.id)
-                case .moveToInbox: sample.moveToInbox(thread.id)
-                case .labels: break
-                }
-            }
-        case .gmail(let row):
-            let write: GmailMailbox.BulkAction
-            switch action {
-            case .archive: write = .archive
-            case .trash: write = .trash
-            case .restore: write = .restore
-            case .toggleRead: write = row.isUnread ? .markRead : .markUnread
-            case .toggleStar: write = .star(!row.isStarred)
-            case .moveToInbox: write = .moveToInbox
-            case .labels: return
-            }
-            Task {
-                let result = await mailbox.performBulk(write, on: [row], with: authentication)
-                if let failure = result.failed.first { error = failure.message }
-            }
-        }
-    }
-
-    private func setLabels(on item: MobileConversation, add: [String], remove: [String]) async throws {
-        switch item {
-        case .sample(let thread):
-            sample.setLabels(on: thread.id, add: add, remove: remove)
-        case .gmail(let row):
-            try await mailbox.changeLabels(on: row, add: add, remove: remove, with: authentication)
+        Task {
+            let result = await mailbox.performBulk(write, on: [row], with: authentication)
+            if let failure = result.failed.first { error = failure.message }
         }
     }
 }
@@ -780,7 +698,8 @@ private struct MobileInboxRow: View {
                             .accessibilityLabel("Starred")
                     }
                     if let date = item.date {
-                        Text(date, format: .dateTime.month(.abbreviated).day())
+                        Text(date, format: Calendar.current.isDateInToday(date)
+                             ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day())
                             .fixedSize()
                     }
                 }
@@ -799,7 +718,8 @@ private struct MobileInboxRow: View {
 
                 if showsAccount || !labels.isEmpty || item.messageCount > 1 {
                     HStack(spacing: 6) {
-                        if showsAccount, case let .gmail(row) = item {
+                        if showsAccount {
+                            let row = item.row
                             let tint = MobileTheme.tint(row.account.id)
                             Text(row.account.email.split(separator: "@").first.map(String.init) ?? row.account.email)
                                 .lineLimit(1)

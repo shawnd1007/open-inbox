@@ -8,9 +8,9 @@ Download and unzip the app archive, then drag **Open Inbox.app** to **Applicatio
 
 ## Open Inbox for iPhone
 
-The native iPhone build includes the Sample Mailbox and supports a unified inbox for personal Gmail accounts. Build it in Xcode for the Simulator or install it directly on your iPhone. [iPhone build and Google sign-in setup](docs/iPhone-setup.md)
+The native iPhone build supports a unified inbox for personal Gmail accounts. Connect Gmail to see your mail. Build it in Xcode for the Simulator or install it directly on your iPhone. [iPhone build and Google sign-in setup](docs/iPhone-setup.md)
 
-## Try the sample mailbox
+## Try the sample mailbox on Mac
 
 **Sample Mailbox uses fictional mail and requires no Google account or credentials.** Select **Sample Mailbox** in the sidebar. Open **Compose** to try typing a draft and see fictional recipient suggestions. Connect Gmail to save or send real drafts.
 

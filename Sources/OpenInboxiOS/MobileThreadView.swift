@@ -16,6 +16,7 @@ struct MobileThreadView: View {
     @State private var actionError: ReaderError?
     @State private var retry = 0
     @State private var messageExpansion: [String: Bool] = [:]
+    @State private var placedInitialScroll = false
     @State private var draftReveal = 0
     @State private var composeRefresh: ComposeRefresh?
     @State private var readerUnread: Bool?
@@ -25,27 +26,21 @@ struct MobileThreadView: View {
     @State private var attachmentDirectory: URL?
 
     var body: some View {
+        let refresh = ReaderRefresh(composition: composeRefresh, messageID: pendingLiveMessageID)
         Group {
-            switch item {
-            case .sample(let sample):
-                conversation(
-                    sample.messages.map { ReaderMessage($0, hasAttachment: sample.hasAttachment && $0.id == sample.messages.last?.id) }
-                )
-            case .gmail:
-                if let loadError {
-                    ContentUnavailableView {
-                        Label("Couldn’t open conversation", systemImage: "exclamationmark.envelope")
-                    } description: {
-                        Text(loadError)
-                    } actions: {
-                        Button("Try Again") { retry += 1 }
-                            .buttonStyle(.borderedProminent)
-                    }
-                } else if let thread {
-                    conversation(thread.messages.map(ReaderMessage.init))
-                } else {
-                    ProgressView("Opening conversation…")
+            if let loadError {
+                ContentUnavailableView {
+                    Label("Couldn’t open conversation", systemImage: "exclamationmark.envelope")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Try Again") { retry += 1 }
+                        .buttonStyle(.borderedProminent)
                 }
+            } else if let thread {
+                conversation(thread.messages.map(ReaderMessage.init))
+            } else {
+                ProgressView("Opening conversation…")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -56,9 +51,7 @@ struct MobileThreadView: View {
             ToolbarItem(placement: .topBarTrailing) { conversationMenu }
         }
         .task(id: retry) { await openConversation() }
-        .task(id: composeRefresh) {
-            if let composeRefresh { await refreshAfterCompose(composeRefresh.operation) }
-        }
+        .task(id: refresh) { await refreshConversation(refresh) }
         .task(id: downloading) {
             if let downloading { await prepareAttachment(downloading) }
         }
@@ -76,37 +69,42 @@ struct MobileThreadView: View {
     }
 
     private var currentItem: MobileConversation {
-        guard case .gmail(let row) = item else { return item }
-        if let updated = mailbox.conversations.first(where: { $0.id == row.id }) { return .gmail(updated) }
+        if let liveRow { return MobileConversation(row: liveRow) }
         guard let thread else { return item }
-        return .gmail(GmailConversation(account: row.account, reference: row.reference, metadata: thread))
+        let row = item.row
+        return MobileConversation(row: GmailConversation(
+            account: row.account, reference: row.reference, metadata: thread, preferDrafts: row.preferDrafts
+        ))
     }
 
-    private var gmailRow: GmailConversation? {
-        if case .gmail(let row) = currentItem { return row }
-        return nil
+    private var liveRow: GmailConversation? {
+        mailbox.conversations.first { $0.id == item.row.id }
     }
 
-    private var accountName: String { gmailRow?.account.email ?? "Sample Mailbox" }
+    private var gmailRow: GmailConversation { currentItem.row }
     private var isUnread: Bool { readerUnread ?? currentItem.isUnread }
 
-    private var labels: [ReaderLabel] {
-        switch currentItem {
-        case .sample(let sample):
-            return Mailbox.demo.labels.filter { sample.labelIDs.contains($0.id) }.map {
-                ReaderLabel(id: $0.id, name: $0.name, tint: MobileTheme.tint($0.name))
-            }
-        case .gmail(let row):
-            return mailbox.labels[row.account.id, default: []]
-                .filter { $0.type.lowercased() == "user" && row.labelIDs.contains($0.id) }
-                .map {
-                    ReaderLabel(id: $0.id, name: $0.name, tint: MobileTheme.labelColor($0.color?.backgroundColor, name: $0.name))
-                }
+    private var pendingLiveMessageID: String? {
+        guard let thread, let observed = liveRow?.metadata?.messages.last,
+              !thread.messages.contains(where: { $0.id == observed.id }) else { return nil }
+        if let observedDate = observed.date, let knownDate = thread.messages.last?.date, observedDate < knownDate {
+            return nil
         }
+        return observed.id
+    }
+
+    private var labels: [ReaderLabel] {
+        let row = gmailRow
+        return mailbox.labels[row.account.id, default: []]
+            .filter { $0.type.lowercased() == "user" && row.labelIDs.contains($0.id) }
+            .map {
+                ReaderLabel(id: $0.id, name: $0.name, tint: MobileTheme.labelColor($0.color?.backgroundColor, name: $0.name))
+            }
     }
 
     private func conversation(_ messages: [ReaderMessage]) -> some View {
         let draft = composeDraft
+        let primaryID = primaryGmailMessage?.id
         let anchor = draft?.request.anchorMessageID.flatMap { id in
             messages.contains { $0.id == id } ? id : nil
         }
@@ -121,7 +119,7 @@ struct MobileThreadView: View {
                     ForEach(messages) { message in
                         VStack(alignment: .leading, spacing: 10) {
                             if let draft, anchor == message.id { inlineEditor(draft) }
-                            messageCard(message, in: messages)
+                            messageCard(message, in: messages, initiallyExpanded: message.id == primaryID)
                         }
                         .id(ThreadScrollTarget.message(message.id))
                     }
@@ -133,6 +131,15 @@ struct MobileThreadView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .accessibilityLabel("Conversation messages")
+            .task(id: messages.isEmpty) {
+                guard !placedInitialScroll, let primaryID else { return }
+                placedInitialScroll = true
+                messageExpansion[primaryID] = true
+                guard composeDraft == nil, messages.count > 1 else { return }
+                await Task.yield()
+                guard !Task.isCancelled, composeDraft == nil else { return }
+                proxy.scrollTo(ThreadScrollTarget.message(primaryID), anchor: .top)
+            }
             .task(id: DraftPlacement(draftID: draft?.id, anchor: anchor, reveal: draftReveal)) {
                 guard draft != nil else { return }
                 if let anchor { messageExpansion[anchor] = true }
@@ -145,20 +152,16 @@ struct MobileThreadView: View {
         }
     }
 
-    private func messageCard(_ message: ReaderMessage, in messages: [ReaderMessage]) -> some View {
+    private func messageCard(_ message: ReaderMessage, in messages: [ReaderMessage], initiallyExpanded: Bool) -> some View {
         MobileMessageCard(
             message: message,
             expanded: Binding(
-                get: { messageExpansion[message.id] ?? (message.id == messages.last?.id) },
+                get: { messageExpansion[message.id] ?? initiallyExpanded },
                 set: { messageExpansion[message.id] = $0 }
             ),
             earlierSenders: Set(messages.prefix { $0.id != message.id }.compactMap(\.senderEmail)).sorted(),
-            fetchInline: gmailRow.map { row in
-                { try await mailbox.download($0, for: row.account, with: authentication) }
-            },
-            fetchHTML: gmailRow.map { row in
-                { try await mailbox.downloadBody($0, for: row.account, with: authentication) }
-            },
+            fetchInline: { try await mailbox.download($0, for: gmailRow.account, with: authentication) },
+            fetchHTML: { try await mailbox.downloadBody($0, for: gmailRow.account, with: authentication) },
             downloading: downloading,
             share: { downloading = $0 },
             compose: { compose($0, messageID: message.id) },
@@ -174,7 +177,7 @@ struct MobileThreadView: View {
             },
             onComplete: { operation in
                 onComposeComplete(operation)
-                if gmailRow != nil { composeRefresh = ComposeRefresh(operation: operation) }
+                composeRefresh = ComposeRefresh(operation: operation)
             }
         )
         .id(draft.id)
@@ -191,7 +194,7 @@ struct MobileThreadView: View {
                 Image(systemName: "tray")
                     .foregroundStyle(MobileTheme.accent)
                     .accessibilityHidden(true)
-                Text(accountName)
+                Text(gmailRow.account.email)
                     .lineLimit(1)
                 if count > 1 {
                     Text("·")
@@ -235,8 +238,9 @@ struct MobileThreadView: View {
                 actionButton("Move to Trash", icon: "trash", action: .trash)
             }
             Spacer(minLength: 8)
-            if let messageID = lastMessageID ?? composeDraft?.request.anchorMessageID {
-                let editingDraft = thread?.messages.last?.labelIDs.contains("DRAFT") == true
+            let primary = primaryGmailMessage
+            if let messageID = primary?.id ?? composeDraft?.request.anchorMessageID {
+                let editingDraft = primary?.labelIDs.contains("DRAFT") == true
                 let hasLocalDraft = composeDraft != nil
                 Button {
                     compose(editingDraft ? .editDraft : .reply, messageID: messageID)
@@ -276,17 +280,14 @@ struct MobileThreadView: View {
     private var conversationMenu: some View {
         Menu {
             Button {
-                if let row = gmailRow {
-                    let shouldMarkUnread = !isUnread
-                    Task { await updateReadStatus(unread: shouldMarkUnread, on: row) }
-                } else {
-                    onAction(.toggleRead, currentItem)
-                }
+                let shouldMarkUnread = !isUnread
+                let row = gmailRow
+                Task { await updateReadStatus(unread: shouldMarkUnread, on: row) }
             } label: {
                 Label(isUnread ? "Mark as Read" : "Mark as Unread",
                       systemImage: isUnread ? "envelope.open" : "envelope.badge")
             }
-            .disabled(changingReadStatus || (gmailRow != nil && thread == nil))
+            .disabled(changingReadStatus || thread == nil)
             Button {
                 onAction(.toggleStar, currentItem)
             } label: {
@@ -295,11 +296,11 @@ struct MobileThreadView: View {
             Button { onAction(.labels, currentItem) } label: {
                 Label("Edit Labels", systemImage: "tag")
             }
-            if let lastMessageID, thread?.messages.last?.labelIDs.contains("DRAFT") != true {
-                Button { compose(.replyAll, messageID: lastMessageID) } label: {
+            if let primary = primaryGmailMessage, !primary.labelIDs.contains("DRAFT") {
+                Button { compose(.replyAll, messageID: primary.id) } label: {
                     Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
                 }
-                Button { compose(.forward, messageID: lastMessageID) } label: {
+                Button { compose(.forward, messageID: primary.id) } label: {
                     Label("Forward", systemImage: "arrowshape.turn.up.right")
                 }
             }
@@ -309,26 +310,20 @@ struct MobileThreadView: View {
         }
     }
 
-    private var lastMessageID: String? {
-        switch item {
-        case .sample(let sample): sample.messages.last?.id
-        case .gmail: thread?.messages.last?.id
-        }
+    private var primaryGmailMessage: GmailMessage? {
+        thread?.latestMessage(preferDrafts: gmailRow.preferDrafts)
     }
 
     private func openConversation() async {
         loadError = nil
+        let row = gmailRow
         do {
-            if let row = gmailRow {
-                let result = try await mailbox.open(row, with: authentication)
-                try Task.checkCancellation()
-                thread = result
-                let unread = result.messages.contains { $0.labelIDs.contains("UNREAD") }
-                readerUnread = unread
-                if unread { await updateReadStatus(unread: false, on: row) }
-            } else if currentItem.isUnread {
-                onAction(.toggleRead, currentItem)
-            }
+            let result = try await mailbox.open(row, with: authentication)
+            try Task.checkCancellation()
+            thread = result
+            let unread = result.messages.contains { $0.labelIDs.contains("UNREAD") }
+            readerUnread = unread
+            if unread { await updateReadStatus(unread: false, on: row) }
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
         }
@@ -354,26 +349,29 @@ struct MobileThreadView: View {
             draftReveal += 1
             return
         }
-        let request: MobileComposeRequest
-        switch item {
-        case .sample(let sample):
-            guard let message = sample.messages.first(where: { $0.id == messageID }) else { return }
-            request = .sample(action, thread: sample, message: message)
-        case .gmail(let row):
-            guard let thread, let message = thread.messages.first(where: { $0.id == messageID }) else { return }
-            request = .gmail(action, thread: thread, message: message, account: row.account)
-        }
-        composeDraft = MobileInlineDraft(request: request)
+        guard let thread, let message = thread.messages.first(where: { $0.id == messageID }) else { return }
+        composeDraft = MobileInlineDraft(request: .gmail(action, thread: thread, message: message, account: gmailRow.account))
     }
 
-    private func refreshAfterCompose(_ operation: ComposeSession.Operation) async {
-        guard let row = gmailRow else { return }
+    private func refreshConversation(_ refresh: ReaderRefresh) async {
+        guard refresh.composition != nil || refresh.messageID != nil else { return }
+        let row = gmailRow
+        defer {
+            if !Task.isCancelled, let composition = refresh.composition, composeRefresh == composition {
+                composeRefresh = nil
+            }
+        }
         do {
             let result = try await mailbox.open(row, with: authentication)
             try Task.checkCancellation()
+            if refresh.composition == nil, let messageID = refresh.messageID,
+               !result.messages.contains(where: { $0.id == messageID }) { return }
             thread = result
+            if !changingReadStatus {
+                readerUnread = result.messages.contains { $0.labelIDs.contains("UNREAD") }
+            }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let operation = refresh.composition?.operation else { return }
             let title = operation == .send ? "Message sent. Couldn’t refresh conversation." : "Draft saved. Couldn’t refresh conversation."
             actionError = ReaderError(title: title, message: error.localizedDescription)
         }
@@ -381,7 +379,7 @@ struct MobileThreadView: View {
 
     private func prepareAttachment(_ attachment: GmailAttachment) async {
         defer { if downloading?.id == attachment.id { downloading = nil } }
-        guard let row = gmailRow else { return }
+        let row = gmailRow
         do {
             let data = try await mailbox.download(attachment, for: row.account, with: authentication)
             try Task.checkCancellation()
@@ -440,6 +438,11 @@ struct MobileThreadView: View {
     private struct ComposeRefresh: Equatable {
         let id = UUID()
         let operation: ComposeSession.Operation
+    }
+
+    private struct ReaderRefresh: Equatable {
+        let composition: ComposeRefresh?
+        let messageID: String?
     }
 }
 

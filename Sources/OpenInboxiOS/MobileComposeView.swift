@@ -16,16 +16,15 @@ enum MobileComposeAction {
 
 struct MobileComposeRequest: Identifiable {
     private enum Source {
-        case new(account: GoogleAccount?, sample: Bool)
+        case new(account: GoogleAccount?)
         case gmail(MobileComposeAction, GmailThread, GmailMessage, GoogleAccount)
-        case sample(MobileComposeAction, MailThread, MailMessage)
     }
 
     let id = UUID()
     private let source: Source
 
-    static func newMessage(account: GoogleAccount? = nil, sample: Bool = false) -> Self {
-        Self(source: .new(account: account, sample: sample))
+    static func newMessage(account: GoogleAccount? = nil) -> Self {
+        Self(source: .new(account: account))
     }
 
     static func gmail(
@@ -34,14 +33,10 @@ struct MobileComposeRequest: Identifiable {
         Self(source: .gmail(action, thread, message, account))
     }
 
-    static func sample(_ action: MobileComposeAction, thread: MailThread, message: MailMessage) -> Self {
-        Self(source: .sample(action, thread, message))
-    }
-
     var title: String {
         switch source {
-        case .new(_, let sample): sample ? "Sample Message" : "New Message"
-        case .gmail(let action, _, _, _), .sample(let action, _, _): action.title
+        case .new: "New Message"
+        case .gmail(let action, _, _, _): action.title
         }
     }
 
@@ -49,7 +44,6 @@ struct MobileComposeRequest: Identifiable {
         switch source {
         case .new: nil
         case .gmail(_, _, let message, _): message.id
-        case .sample(_, _, let message): message.id
         }
     }
 
@@ -61,20 +55,8 @@ struct MobileComposeRequest: Identifiable {
     @MainActor
     func prepare(mailbox: GmailMailbox, authentication: GoogleOAuth) async throws -> ComposeRequest {
         switch source {
-        case let .new(account, sample):
-            return ComposeRequest(account: account, isSample: sample)
-        case let .sample(action, thread, message):
-            let correspondent = message.isOutgoing
-                ? thread.messages.last { !$0.isOutgoing }?.address ?? ""
-                : message.address
-            return ComposeRequest(
-                account: nil,
-                to: action == .forward ? "" : correspondent,
-                subject: action == .forward ? Self.forwardSubject(thread.subject) : thread.subject,
-                body: action == .forward
-                    ? Self.forwardBody(from: message.sender, subject: thread.subject, content: message.body) : "",
-                isSample: true
-            )
+        case let .new(account):
+            return ComposeRequest(account: account)
         case let .gmail(action, thread, message, account):
             return try await gmailRequest(
                 action, thread: thread, message: message, account: account,
@@ -182,10 +164,9 @@ final class MobileInlineDraft: ObservableObject, Identifiable {
                 let prepared = try await request.prepare(mailbox: mailbox, authentication: authentication)
                 try Task.checkCancellation()
                 guard let self else { return }
-                let directory = mailbox.recipientDirectory
-                if prepared.isSample { directory.loadSample(.demo) }
                 let editing = ComposeSession(
-                    authentication: authentication, request: prepared, recipientDirectory: directory, onSave: {}
+                    authentication: authentication, request: prepared,
+                    recipientDirectory: mailbox.recipientDirectory, onSave: {}
                 )
                 editing.didSend = { [weak self] in self?.completedOperation = .send }
                 editing.didSave = { [weak self] in self?.completedOperation = .save }
@@ -401,10 +382,7 @@ private struct MobileComposer: View {
     private var sender: some View {
         HStack(spacing: 8) {
             Circle().fill(MobileTheme.accent).frame(width: 8, height: 8).accessibilityHidden(true)
-            if session.request.isSample {
-                Text(Mailbox.sampleAddress)
-                    .accessibilityLabel("From, \(Mailbox.sampleAddress)")
-            } else if session.senderLocked || session.authentication.accounts.count <= 1 {
+            if session.senderLocked || session.authentication.accounts.count <= 1 {
                 let email = session.sender?.email ?? "Account unavailable"
                 Text(email)
                     .accessibilityLabel("From, \(email)")
@@ -474,8 +452,6 @@ private struct MobileComposer: View {
     private var status: some View {
         if let problem = session.problem {
             statusLabel(problem, icon: "exclamationmark.circle", color: .red)
-        } else if session.request.isSample {
-            statusLabel("Connect Gmail to send or save drafts.", icon: "info.circle")
         } else if draft.request.forwardsAttachments {
             statusLabel("Forwarding the message text only.", icon: "paperclip")
         }

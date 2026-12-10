@@ -1,6 +1,6 @@
 # Open Inbox for iPhone
 
-Open **OpenInbox-iOS.xcodeproj** in Xcode and run the **OpenInboxMobile** scheme. The app supports iOS 17 and later. It opens the fictional Sample Mailbox immediately, including search, categories, labels, conversation actions, and compose. The Sample Mailbox works in the Simulator.
+Open **OpenInbox-iOS.xcodeproj** in Xcode and run the **OpenInboxMobile** scheme. The app supports iOS 17 and later. On the first launch, use **Connect Gmail** to open your inbox.
 
 ## Connect personal Gmail accounts
 
@@ -27,6 +27,8 @@ Open **OpenInbox-iOS.xcodeproj** in Xcode and run the **OpenInboxMobile** scheme
 6. In the app, tap **Connect Gmail** and select an address. Approve access in Google using that address. To connect the second address, open the account button and select it. **Mailboxes** lets you switch between the Unified Inbox and each account.
 
 Gmail refreshes when you open the app. You can also pull down in the inbox to refresh. Keep Gmail’s iPhone notifications enabled to receive new-mail alerts on the Lock Screen. Open Inbox stores the sign-in in the iPhone Keychain and loads remote images only when you choose **Load Images** for a message.
+
+The inbox preview shows the newest sent or received message in a conversation. Opening a conversation takes you to that message, with earlier messages above it. In Drafts, the preview and reader open at the most recent draft in that conversation.
 
 **Compose** opens above the mailbox. Replies, forwards, and draft edits open inside the conversation above the message you selected. You can scroll to read the original while keeping your draft open.
 

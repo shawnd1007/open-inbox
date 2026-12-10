@@ -15,13 +15,6 @@ enum MobileTheme {
     }
 
     static func labelColor(_ value: String?, name: String) -> Color {
-        switch value {
-        case "purple": return category(.forums)
-        case "cyan": return category(.social)
-        case "orange": return category(.updates)
-        case "blue": return category(.primary)
-        default: break
-        }
         guard let value, value.count == 7, value.first == "#",
               let hex = UInt32(value.dropFirst(), radix: 16) else { return tint(name) }
         var hue: CGFloat = 0
@@ -102,99 +95,28 @@ struct MobileAvatar: View {
     }
 }
 
-enum MobileConversation: Identifiable, Hashable {
-    case sample(MailThread)
-    case gmail(GmailConversation)
+struct MobileConversation: Identifiable, Hashable {
+    let row: GmailConversation
 
-    var id: String {
-        switch self {
-        case .sample(let thread): "sample:\(thread.id)"
-        case .gmail(let row): "gmail:\(row.account.id):\(row.reference.id)"
-        }
-    }
-
-    var subject: String {
-        switch self {
-        case .sample(let thread): thread.subject
-        case .gmail(let row): row.subject
-        }
-    }
+    var id: String { "gmail:\(row.account.id):\(row.reference.id)" }
+    var subject: String { row.subject }
+    var snippet: String { row.snippet }
+    var date: Date? { row.date }
+    var isUnread: Bool { row.isUnread }
+    var isStarred: Bool { row.isStarred }
+    var isTrashed: Bool { row.labelIDs.contains("TRASH") }
+    var isInInbox: Bool { row.labelIDs.contains("INBOX") }
+    var labelIDs: Set<String> { row.labelIDs }
+    var messageCount: Int { row.count ?? 0 }
 
     var sender: String {
-        switch self {
-        case .sample(let thread): thread.sender
-        case .gmail(let row): row.sender
-        }
-    }
-
-    var snippet: String {
-        switch self {
-        case .sample(let thread): thread.snippet
-        case .gmail(let row): row.snippet
-        }
-    }
-
-    var date: Date? {
-        switch self {
-        case .sample(let thread): thread.date
-        case .gmail(let row): row.date
-        }
-    }
-
-    var isUnread: Bool {
-        switch self {
-        case .sample(let thread): thread.isUnread
-        case .gmail(let row): row.isUnread
-        }
-    }
-
-    var isStarred: Bool {
-        switch self {
-        case .sample(let thread): thread.isStarred
-        case .gmail(let row): row.isStarred
-        }
-    }
-
-    var isTrashed: Bool {
-        switch self {
-        case .sample(let thread): thread.isTrashed
-        case .gmail(let row): row.labelIDs.contains("TRASH")
-        }
-    }
-
-    var isInInbox: Bool {
-        switch self {
-        case .sample(let thread): thread.isInInbox
-        case .gmail(let row): row.labelIDs.contains("INBOX")
-        }
-    }
-
-    var labelIDs: Set<String> {
-        switch self {
-        case .sample(let thread): thread.labelIDs
-        case .gmail(let row): row.labelIDs
-        }
-    }
-
-    var messageCount: Int {
-        switch self {
-        case .sample(let thread): thread.messages.count
-        case .gmail(let row): row.count ?? 0
-        }
-    }
-
-    var category: MailCategory? {
-        switch self {
-        case .sample(let thread): thread.category
-        case .gmail(let row): MailCategory.allCases.first { row.labelIDs.contains($0.mobileGmailID) }
-        }
+        if row.latestMessage?.labelIDs.contains("DRAFT") == true { return "Draft" }
+        if row.latestMessage?.labelIDs.contains("SENT") == true { return "You" }
+        return row.sender
     }
 
     var hasKnownAttachment: Bool {
-        switch self {
-        case .sample(let thread): thread.hasAttachment
-        case .gmail(let row): row.metadata?.messages.contains { !$0.attachments.isEmpty } ?? false
-        }
+        row.metadata?.messages.contains { !$0.attachments.isEmpty } ?? false
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }

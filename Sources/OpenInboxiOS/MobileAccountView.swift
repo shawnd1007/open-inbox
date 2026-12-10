@@ -2,9 +2,7 @@ import SwiftUI
 
 struct MobileAccountView: View {
     @ObservedObject var authentication: GoogleOAuth
-    let showingSample: Bool
     let useGmail: () -> Void
-    let useSample: () -> Void
     let didDisconnect: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -28,16 +26,6 @@ struct MobileAccountView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                }
-                Section {
-                    Button {
-                        useSample()
-                    } label: {
-                        Label("Open Sample Mailbox", systemImage: "envelope")
-                    }
-                    .disabled(operation != nil || showingSample)
-                } footer: {
-                    Text("The sample uses fictional messages and works without signing in.")
                 }
             }
             .scrollContentBackground(.hidden)

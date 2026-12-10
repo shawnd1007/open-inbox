@@ -150,9 +150,16 @@ struct GmailClient: Sendable {
 
     func thread(id: String, format: GmailThreadFormat = .full) async throws -> GmailThread {
         let url = threadURL(id: id)
-        var items = [URLQueryItem(name: "format", value: format.rawValue)]
-        if format == .metadata {
+        var items = [URLQueryItem(name: "format", value: format == .metadata ? "metadata" : "full")]
+        switch format {
+        case .full:
+            break
+        case .metadata:
             items += ["From", "Subject", "To", "Cc", "Date"].map { URLQueryItem(name: "metadataHeaders", value: $0) }
+        case .preview:
+            items.append(URLQueryItem(
+                name: "fields", value: "id,messages(id,labelIds,snippet,internalDate,payload(headers))"
+            ))
         }
         return try await request(url, query: items)
     }
@@ -357,8 +364,8 @@ struct GmailClient: Sendable {
     }
 }
 
-enum GmailThreadFormat: String, Sendable {
-    case full, metadata
+enum GmailThreadFormat: Sendable {
+    case full, metadata, preview
 }
 
 enum GmailClientError: LocalizedError {
@@ -501,6 +508,25 @@ struct GmailThreadReference: Decodable, Identifiable, Hashable, Sendable {
 struct GmailThread: Decodable, Identifiable, Hashable, Sendable {
     let id: String
     let messages: [GmailMessage]
+
+    private enum CodingKeys: String, CodingKey { case id, messages }
+
+    init(id: String, messages: [GmailMessage]) {
+        self.id = id
+        self.messages = messages.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(String.self, forKey: .id),
+            messages: try container.decode([GmailMessage].self, forKey: .messages)
+        )
+    }
+
+    func latestMessage(preferDrafts: Bool = false) -> GmailMessage? {
+        messages.last { $0.labelIDs.contains("DRAFT") == preferDrafts } ?? messages.last
+    }
 }
 
 struct GmailAttachment: Identifiable, Hashable, Sendable {
